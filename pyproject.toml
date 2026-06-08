@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mini-claude"
+version = "1.0.0"
+description = "A minimal Python coding agent with Claude Code architecture"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "anthropic>=0.40.0",
+    "openai>=1.50.0",
+    "rich>=13.0.0",
+    "prompt-toolkit>=3.0.0",
+]
+
+[project.scripts]
+mini-claude = "mini_claude.main:main"
+
+[tool.setuptools.packages.find]
+include = ["mini_claude*"]
