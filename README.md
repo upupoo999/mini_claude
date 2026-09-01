@@ -1,90 +1,131 @@
-# Mini-Claude: A Lightweight Code Agent CLI
+# Mini Claude
 
-A minimal Python coding agent CLI built from scratch — no LangChain, ~5K lines of pure Python.
+一个从零实现的轻量级编码 Agent CLI（纯 Python，无 LangChain 依赖）。
+以 Claude Agent SDK / Codex 的设计理念组织：**事件驱动的运行循环 + 协议化扩展点 + 分层沙盒**。
 
-Supports the full agent workflow: understand requirements → explore code → plan → execute → debug.
+## ✨ 特性
 
-## Features
+- **Agentic 循环**：模型自主决策 → 并行工具执行 → 结果回填 → 迭代直到完成
+- **L2 真流式**：逐 delta 输出（Live 渲染，结束时替换为 Markdown 富文本）
+- **受控并行**：只读工具 `gather` 并发、按请求顺序回填
+- **权限系统**：规则引擎（allow/ask/deny）+ 5 种模式 + 危险命令/敏感路径/工作区边界检查
+- **分级上下文压缩**：Layer 0 裁剪 → Layer 1 窗口化+摘要 → Layer 2 强制；压缩前全量归档，`/restore` 可回滚
+- **分层沙盒**：L1 软沙盒（超时/进程组 kill/env 白名单/输出上限）+ L2 bwrap 硬隔离（只读根+工作区可写+断网）
+- **会话管理**：多会话持久化，`/resume` 按时间倒排选择；每次启动独立会话
+- **扩展点**：内置工具 / MCP Server / Skill / 只读探索子 agent / Hooks 全部协议化
+- **可观测性**：事件 JSONL 落盘（`--record`）+ `--trace` 轨迹渲染 + `/stats` token 记账（含子 agent）
 
-- **ReAct autonomous loop** — Agent decides which files to read, edit, or commands to run
-- **10 built-in tools** — file I/O, grep/glob search, shell execution, web fetch/search, skill invocation
-- **5-level permission model** — default / plan / acceptEdits / bypassPermissions / dontAsk, with dangerous command interception, sensitive path protection, and workspace boundary checks
-- **Plan Mode** — Read-only planning phase with user approval before execution
-- **4-tier context compression** — Graduated strategy: budget truncation → stale result snipping → idle gap cleanup → model summarization, with circuit breaker
-- **Session persistence** — Project-isolated storage, atomic writes, interactive resume
-- **MCP protocol support** — Extend tools via external MCP servers (stdio transport)
-- **Dual backend** — Anthropic and OpenAI-compatible APIs
+## 🏗️ 架构
 
-## Quick Start
+```
+entrypoints/          CLI / REPL / Plan 状态机
+bootstrap/            Composition Root：组装 model/tools/policy/approval/loop
+transport/            Presenter（渲染）+ ApprovalHandler（审批）
+runtime/              AgentLoop 主循环 / Hooks / 子 agent / 预算守卫
+models/               OpenAI 兼容模型适配器（complete + stream）
+tools/                Tool 协议实现：内置工具 / MCP / 权限 / 检查点
+execution/            执行层：LocalExecEnv（软）/ BwrapExecEnv（硬）
+context/              上下文组装：CLAUDE.md / memory / skill 注入 + 分级压缩
+session/              会话持久化（按项目隔离，原子写）
+observability/        Recorder / Tracing / Stats 记账
+core/                 纯领域类型：Event / Message / Run / Protocol
+config/               AgentConfig（静态能力）/ RunConfig（动态约束）
+```
+
+依赖方向（单向，核心不依赖上层实现）：
+
+```
+entrypoints → bootstrap → runtime/transport
+                ↓
+models / tools / context / session / observability
+                ↓
+              core（协议与类型）
+```
+
+**三个核心概念**（贯穿全项目）：
+- **State**：系统当前处于什么状态（RunState / 压缩水位）
+- **Event**：刚才发生了什么（不可变事实，流向 Recorder）
+- **Hook**：在运行路径的固定位置允许干预行为（控制点，与 Event 分离）
+
+## 🚀 快速开始
 
 ```bash
+# 安装（editable，含全部依赖）
+cd mini-claude
 pip install -e .
+
+# 配置 API（OpenAI 兼容，如 DeepSeek）
+export OPENAI_API_KEY=sk-xxx
+export OPENAI_BASE_URL=https://api.deepseek.com/v1   # 可选
+export MINI_CLAUDE_MODEL=deepseek-v4-flash           # 可选
+
+# 运行
+mini-claude                          # 进入 REPL
+mini-claude "修复 xxx 的 bug"        # 一次性任务
 ```
 
-Set your API key:
+## 🖥️ CLI 参数
+
+| 参数 | 说明 |
+|---|---|
+| `-m / --model` | 模型名（默认 `$MINI_CLAUDE_MODEL` 或 gpt-4o） |
+| `--api-base` | OpenAI 兼容 API 地址 |
+| `-y / --yolo` | 绕过权限确认（deny 规则仍生效） |
+| `--plan` | Plan 模式：只读探索 + 写计划文件 |
+| `--accept-edits` | 自动接受文件编辑 |
+| `--dont-ask` | 自动拒绝确认（CI） |
+| `--resume [ID]` | 恢复会话（无 ID = 最近一个） |
+| `--max-turns N` | 一次性任务的最大轮次（REPL 每轮默认 50） |
+| `--record` | 记录轨迹 JSONL（benchmark/eval 用） |
+| `--trace [RUN_ID]` | 渲染轨迹（无 ID 列出最近 10 条） |
+| `--sandbox bwrap` | run_shell 走 bwrap 硬沙盒（缺失自动回退） |
+
+## 💬 REPL 命令
+
+| 分类 | 命令 |
+|---|---|
+| 会话 | `/resume`（列表选择）· `exit` |
+| 上下文 | `/compact` · `/history` · `/restore <seq>` |
+| 工具 | `/undo [N]`（文件回滚） |
+| 权限 | `/mode [default\|acceptEdits\|bypassPermissions\|dontAsk]` |
+| 统计 | `/stats` · `/status` |
+| MCP | `/mcp [server]` |
+| 技能 | `/skill [name]` |
+| Plan | `/plan <任务>` · `/execute` · `/revise <反馈>` · `/cancel` · `/plan-path` |
+| 其他 | `/help` · `/verbose` · `/` Tab 补全 · **ESC/Ctrl+C 中断当前响应** |
+
+## 🔐 权限模式
+
+| 模式 | 行为 |
+|---|---|
+| default | 只读自动放行；写文件/命令需确认（fail-closed） |
+| acceptEdits | 写/编辑自动放行；run_shell 仍确认 |
+| bypassPermissions | 全部放行（deny 规则仍生效） |
+| dontAsk | 未预批准的直接拒绝（CI） |
+| plan | 只读探索 + 只写 plan 文件（含只读 shell） |
+
+拒绝时可补充说明（`n` 后输入），备注会发给模型让它调整。
+
+## 🧪 沙盒
+
+- **L1 软沙盒（默认）**：超时、进程组 kill、环境变量白名单（不透传密钥）、输出上限
+- **L2 硬沙盒（`--sandbox bwrap`）**：只读根 + 工作区可写 + 断网；跑不可信代码或 `--yolo` 时建议开启
+
+## 📊 可观测性
 
 ```bash
-export ANTHROPIC_API_KEY=sk-ant-...
-# or
-export OPENAI_API_KEY=sk-...
-export OPENAI_BASE_URL=https://api.openai.com/v1
+mini-claude --record                 # 记录轨迹（runs/<日期>/<id>.jsonl + index）
+mini-claude --trace                  # 列出最近轨迹
+mini-claude --trace <run_id>         # 渲染某次轨迹
+# REPL 内 /stats 查看 token 消耗（含子 agent）
 ```
 
-Run:
+## 📁 文档
+
+详见 `docs/`（day1-6 设计记录、架构、沙盒、手动测试计划）。
+
+## ✅ 测试
 
 ```bash
-python -m mini_claude              # Interactive REPL
-python -m mini_claude "fix a bug"  # One-shot
-python -m mini_claude --yolo       # Skip permission prompts
-python -m mini_claude --plan       # Start in plan mode
+python -m unittest discover -s tests   # 191 个测试
 ```
-
-## Architecture
-
-```
-mini_claude/
-├── main.py                  # CLI entry point
-├── QueryEngine.py           # Session engine: message history, token/cost, dual backend
-├── query.py                 # Single-turn query loop (streaming + tool execution)
-├── Tool.py                  # Tool protocol: ToolDefinition / ToolRegistry / ToolResult
-├── tools.py                 # Tool registration & permission callbacks
-├── context.py               # System prompt builder + token estimation
-├── ui.py                    # Rich TUI: spinner, diff coloring, panels
-├── bootstrap/state.py       # Centralized AppState
-├── entrypoints/
-│   ├── init.py              # Runtime assembly: client creation, model resolution, session restore
-│   └── cli.py               # Argument parsing, resume/list/help
-├── screens/repl.py          # Interactive REPL with commands
-├── builtin_tools/           # Tool implementations
-│   ├── file_read.py / file_edit.py / bash.py
-│   ├── grep.py / glob.py / web_fetch.py / web_search.py
-├── services/
-│   ├── api/                 # Anthropic + OpenAI clients, side query
-│   ├── compact/             # 4-tier compression pipeline
-│   ├── context/             # ContextManager, token estimator, stats
-│   ├── cost/budget.py       # Token budget & USD estimation
-│   ├── mcp/                 # MCP integration (connection + manager)
-│   ├── plan/manager.py      # Plan mode: enter/exit/toggle/approval
-│   └── session/store.py     # JSON file session persistence
-├── hooks/tool_permission/
-│   └── handlers.py          # 9-step decision chain for 5 permission modes
-├── memdir/                  # Memory system: CRUD + MEMORY.md index
-├── skills/                  # Skill system: discovery + parsing + execution
-└── schemas/ + utils/        # Shared types + frontmatter parsing
-```
-
-## Key Design Decisions
-
-**Permission model**: 9-step decision chain. Settings.json rules (user's explicit intent) > tool-specific callbacks > declarative fields (`read_only`/`plan_safe`/`is_destructive`) > fail-closed fallback. Three detection layers: dangerous commands (17 patterns), system-modifying commands (12 patterns), sensitive paths (11 patterns).
-
-**Plan Mode**: Two entry paths (`/plan` command + `enter_plan_mode` tool) share a unified `activate`/`deactivate` lifecycle for `exit_plan_mode` to prevent state leakage across sessions.
-
-**4-tier compression**: Free → cheap → expensive. Truncate individual oversized results → replace stale read-only results with placeholders → collapse idle gaps → model summarization. Ladder threshold (95%→65%) prevents repeated triggering. Circuit breaker after 3 consecutive failures.
-
-**Interrupt recovery**: Ctrl+C uses dual-path handling — `KeyboardInterrupt` during input (prompt_toolkit owns the terminal) vs signal→`CancelledError` during execution (asyncio owns the loop). Message history rolls back to pre-interrupt snapshot, user input auto-restores.
-
-**Dual backend**: Two parallel message lists (`_anthropic_messages` / `_openai_messages`) rather than a unified intermediate format — Anthropic's nested content blocks and OpenAI's flat role-based messages are fundamentally lossy to convert between.
-
-## License
-
-MIT

@@ -1,0 +1,30 @@
+"""RunConfig —— 一次运行的动态约束。
+
+类比「工单」：这次任务给多少预算、多少轮、多长超时。每次运行不同。
+benchmark 场景正好用上：每个 Polyglot 题目 = 一个 Run，用 RunConfig 控成本。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass
+class RunConfig:
+    max_turns: int = 50              # 单次运行最大 agentic 轮数（防死循环）
+    max_tokens: int | None = None    # 总 token 上限（input + output）
+    timeout_s: float | None = None   # 超时上限
+    trace: bool = True               # 是否记录事件流（JSONL）
+
+    # ── 上下文压缩配置（1M 窗口，分级触发）──
+    max_context_window: int = 1_000_000        # 模型上下文窗口（token）
+    compress_threshold: float = 0.8            # 触发区：token 占比 ≥ 0.8
+    compress_force_threshold: float = 0.95     # 强制区：token 占比 > 0.95
+    compress_warn_ratio: float = 0.6           # 预警区：token 占比 ≥ 0.6（Layer 0）
+    compress_turns: int = 120                  # 触发区：活跃轮次 ≥ 120
+    compress_force_turns: int = 250            # 强制区：累计轮次 ≥ 250
+    keep_recent_turns: int = 15                # 自动压缩保留最近轮数
+    keep_recent_manual: int = 8                # /compact 保留最近轮数
+    keep_recent_force: int = 3                 # 强制压缩保留最近轮数
+    compress_cooldown: int = 10                # 压缩后冷却轮数（防频繁压缩）
+
+    # 决策：不做 USD 计价（各模型价格不同不可信），只统计 token + 轮数

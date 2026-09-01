@@ -1,0 +1,58 @@
+"""bootstrap 测试：composition root 用 MockModel 端到端跑通。"""
+import asyncio
+import tempfile
+import unittest
+from pathlib import Path
+
+from mini_claude.bootstrap.agent_factory import create_agent
+from mini_claude.config.agent import AgentConfig, ModelConfig
+from mini_claude.config.run import RunConfig
+from mini_claude.core.run import Run
+from mini_claude.models.mock import MockModel
+from mini_claude.transport.approval import AutoApproveHandler
+from mini_claude.transport.presenter import NullPresenter
+
+
+class TestBootstrap(unittest.IsolatedAsyncioTestCase):
+    async def test_create_agent_end_to_end_with_mock(self):
+        tmp = tempfile.mkdtemp()
+        work = Path(tmp) / "task"
+        work.mkdir()
+        config = AgentConfig(
+            model=ModelConfig(name="mock"),
+            system_prompt="You are a coding agent.",
+            tools=["read_file", "write_file", "run_shell"],
+            permission_mode="bypassPermissions",
+        )
+        model = MockModel([
+            [("write_file", {"file_path": "a.py", "content": "print(1)\n"})],
+            "done",
+        ])
+        loop = create_agent(
+            config=config,
+            run_config=RunConfig(max_turns=10),
+            approval=AutoApproveHandler(),
+            presenter=NullPresenter(),
+            model=model,  # 测试注入 MockModel
+        )
+        run = Run(run_id="boot1", task="write a.py", cwd=work)
+        final = await loop.run(run, "write a.py", config.system_prompt)
+        self.assertEqual(final.content, "done")
+        self.assertTrue((work / "a.py").exists())
+        self.assertEqual(run.status.value, "completed")
+
+    def test_create_agent_defaults(self):
+        import os
+        os.environ["OPENAI_API_KEY"] = "test-key"  # 仅构造用，不会真实调用
+        try:
+            config = AgentConfig(model=ModelConfig(name="gpt-4o"), system_prompt="s", tools=["run_shell"])
+            loop = create_agent(config=config, run_config=RunConfig(), approval=AutoApproveHandler(), presenter=NullPresenter())
+            self.assertIsNotNone(loop)
+            names = {t.name for t in loop._registry.list_enabled(config.tools)}
+            self.assertEqual(names, {"run_shell"})
+        finally:
+            os.environ.pop("OPENAI_API_KEY", None)
+
+
+if __name__ == "__main__":
+    unittest.main()

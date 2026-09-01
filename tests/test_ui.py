@@ -1,0 +1,173 @@
+"""UI 批：工具卡片化 / 耗时 / /help /status /verbose / 折叠。"""
+import unittest
+
+from mini_claude.bootstrap.agent_factory import create_agent
+from mini_claude.config.agent import AgentConfig, ModelConfig
+from mini_claude.config.run import RunConfig
+from mini_claude.core.events import (
+    RunCompleted, RunStarted, ToolCallCompleted, ToolCallStarted,
+)
+from mini_claude.core.run import RunStatus
+from mini_claude.entrypoints.repl import _cmd_status, handle_repl_command
+from mini_claude.models.mock import MockModel
+from mini_claude.transport.approval import AutoApproveHandler
+from mini_claude.transport.presenter import (
+    NullPresenter, RichPresenter, _brief, _fmt_elapsed, _friendly_name,
+)
+
+
+class TestPresenterHelpers(unittest.TestCase):
+    def test_friendly_name(self):
+        self.assertEqual(_friendly_name("run_shell"), "Bash")
+        self.assertEqual(_friendly_name("read_file"), "Read")
+        self.assertEqual(_friendly_name("mcp__codegraph__codegraph_explore"), "MCP:codegraph")
+        self.assertEqual(_friendly_name("unknown_tool"), "unknown_tool")
+
+    def test_brief(self):
+        self.assertEqual(_brief({"file_path": "a.py"}), " (a.py)")
+        self.assertEqual(_brief({"command": "pytest -q"}), " (pytest -q)")
+        self.assertEqual(_brief({"task": "explore auth"}), " (explore auth)")
+        self.assertEqual(_brief({}), "")
+
+    def test_fmt_elapsed(self):
+        self.assertEqual(_fmt_elapsed(1.23), "  (1.2s)")
+        self.assertEqual(_fmt_elapsed(0.01), "")
+
+class TestStreamingRender(unittest.TestCase):
+    def test_render_delta_non_tty_raw(self):
+        """非 TTY：流式保持原文（测试/管道安全，不触发 rich Live）。"""
+        import io
+        from contextlib import redirect_stdout
+        from mini_claude.core.protocols import Delta
+        p = RichPresenter()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            p.render_delta(Delta(text="**bold** `code`"))
+        self.assertIn("**bold** `code`", buf.getvalue())
+
+    def test_stop_stream_no_crash(self):
+        from mini_claude.core.protocols import Delta
+        p = RichPresenter()
+        p._stop_stream()   # 没开 Live 也不报错
+
+
+class TestModeCommand(unittest.IsolatedAsyncioTestCase):
+    async def test_mode_switch(self):
+        from mini_claude.entrypoints.repl import _cmd_mode
+        config = AgentConfig(
+            model=ModelConfig(name="mock"), system_prompt="s",
+            tools=["run_shell"], permission_mode="default",
+        )
+        loop = create_agent(
+            config=config, run_config=RunConfig(),
+            approval=AutoApproveHandler(), presenter=NullPresenter(),
+            model=MockModel(["done"]),
+        )
+        policy = loop._policy
+        self.assertEqual(policy._mode, "default")
+        self.assertTrue(await handle_repl_command(loop, None, "/mode"))
+        self.assertTrue(await handle_repl_command(loop, None, "/mode acceptEdits"))
+        self.assertEqual(policy._mode, "acceptEdits")
+        self.assertTrue(await handle_repl_command(loop, None, "/mode bypassPermissions"))
+        self.assertEqual(policy._mode, "bypassPermissions")
+        self.assertTrue(await handle_repl_command(loop, None, "/mode invalid"))  # 无效不崩
+        self.assertEqual(policy._mode, "bypassPermissions")
+        await handle_repl_command(loop, None, "/mode default")
+
+
+class TestUnknownCommand(unittest.TestCase):
+    def test_looks_like_command(self):
+        from mini_claude.entrypoints.repl import _looks_like_command
+        self.assertTrue(_looks_like_command("/excute"))     # 拼错的命令 → 应本地拒绝
+        self.assertTrue(_looks_like_command("/foo"))
+        self.assertFalse(_looks_like_command("/tmp 是什么"))  # 正常提问 → 发给模型
+        self.assertFalse(_looks_like_command("读一下 /tmp"))
+
+
+class TestApprovalPreview(unittest.TestCase):
+    def test_action_preview(self):
+        from mini_claude.transport.approval import _action_preview
+        self.assertEqual(_action_preview("run_shell", {"command": "pytest -q"}), "pytest -q")
+        self.assertEqual(_action_preview("write_file", {"file_path": "a.py"}), "file_path: a.py")
+        self.assertEqual(_action_preview("run_shell", {}), "")
+
+
+class TestMarkupSafety(unittest.TestCase):
+    def test_result_panel_escapes_markup(self):
+        """含方括号的结果不应触发 rich MarkupError。"""
+        from mini_claude.transport.presenter import _result_panel
+        panel = _result_panel("[ERROR] line [x] and [/* c */]", "red")
+        self.assertIsNotNone(panel)
+
+    def test_presenter_renders_brackets_in_results(self):
+        p = RichPresenter()
+        p(ToolCallStarted(run_id="r1", call_id="c1", name="run_shell", args={"command": "echo"}))
+        p(ToolCallCompleted(run_id="r1", call_id="c1", name="run_shell", ok=False,
+                            result="[ERROR] [x] [/* content */]"))
+        # 不抛异常即可
+
+
+class TestRichPresenterSmoke(unittest.TestCase):
+    def test_render_event_stream(self):
+        p = RichPresenter()
+        p(RunStarted(run_id="r1", task="task", cwd="/tmp"))
+        p(ToolCallStarted(run_id="r1", call_id="c1", name="read_file", args={"file_path": "a.py"}))
+        p(ToolCallCompleted(run_id="r1", call_id="c1", name="read_file", ok=True, result="content"))
+        p(RunCompleted(run_id="r1", status=RunStatus.COMPLETED))
+        # 事件流渲染不抛异常即可（输出走 rich console）
+
+
+class TestReplUICommands(unittest.IsolatedAsyncioTestCase):
+    async def _loop(self):
+        config = AgentConfig(
+            model=ModelConfig(name="mock"), system_prompt="s",
+            tools=["run_shell"], permission_mode="default",
+        )
+        return create_agent(
+            config=config, run_config=RunConfig(),
+            approval=AutoApproveHandler(), presenter=NullPresenter(),
+            model=MockModel(["done"]),
+        )
+
+    async def test_help(self):
+        loop = await self._loop()
+        self.assertTrue(await handle_repl_command(loop, None, "/help"))
+
+    async def test_commands_without_session(self):
+        """未聊过（session=None）时 / 命令也能用，且不崩（之前被误发到模型）。"""
+        loop = await self._loop()
+        self.assertTrue(await handle_repl_command(loop, None, "/help"))
+        self.assertTrue(await handle_repl_command(loop, None, "/compact"))
+        self.assertTrue(await handle_repl_command(loop, None, "/restore 1"))
+        self.assertTrue(await handle_repl_command(loop, None, "/stats"))
+
+    async def test_verbose_toggle(self):
+        """/verbose 切换工具结果展开/折叠（默认折叠，对齐 Codex）。"""
+        presenter = RichPresenter()
+        config = AgentConfig(
+            model=ModelConfig(name="mock"), system_prompt="s",
+            tools=["run_shell"], permission_mode="default",
+        )
+        loop = create_agent(
+            config=config, run_config=RunConfig(),
+            approval=AutoApproveHandler(), presenter=presenter,
+            model=MockModel(["done"]),
+        )
+        self.assertFalse(presenter._show_results)      # 默认折叠
+        self.assertTrue(await handle_repl_command(loop, None, "/verbose"))
+        self.assertTrue(presenter._show_results)
+        self.assertTrue(await handle_repl_command(loop, None, "/verbose"))
+        self.assertFalse(presenter._show_results)
+
+    async def test_status(self):
+        loop = await self._loop()
+
+        class _Plan:
+            is_active = False
+            path = None
+
+        _cmd_status(loop, None, _Plan())   # 不抛异常
+
+
+if __name__ == "__main__":
+    unittest.main()

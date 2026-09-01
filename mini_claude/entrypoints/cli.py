@@ -1,41 +1,87 @@
+"""entrypoints/cli —— 新 harness 的 CLI 入口（旧 QueryEngine 已退役）。"""
 from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
+import time
+import uuid
+from pathlib import Path
 
-from .init import create_runtime
-from ..screens.repl import run_repl
-from ..ui import print_error
+from rich.console import Console
+
+from mini_claude.bootstrap.agent_factory import attach_mcp_tools, create_agent
+from mini_claude.execution import BwrapExecEnv
+from mini_claude.bootstrap.settings import load_permission_rules
+from mini_claude.bootstrap.system_prompt import DEFAULT_SYSTEM_PROMPT, plan_mode_section
+from mini_claude.entrypoints.plan import generate_plan_path
+from mini_claude.observability.recorder import JsonlRecorder
+from mini_claude.observability.stats import StatsHook, StatsLedger
+from mini_claude.observability.tracing import render_trajectory_from_file
+from mini_claude.session.store import list_sessions
+from mini_claude.runtime.hooks import ProtectDotenvHook
+from mini_claude.config.agent import AgentConfig, ModelConfig
+from mini_claude.config.run import RunConfig
+from mini_claude.core.run import Run
+from mini_claude.transport.approval import AutoApproveHandler, CLIApprovalHandler
+from mini_claude.tools.mcp import discover_mcp_config, load_mcp_config
+from mini_claude.transport.presenter import MultiSink, RichPresenter
+
+from .repl import run_repl
+
+DEFAULT_TOOLS = ["read_file", "write_file", "edit_file", "run_shell", "grep_search", "list_files", "write_memory", "read_skill", "delegate_task"]
+DEFAULT_MODEL = "gpt-4o"
+
+HELP = """\
+Usage: mini-claude [options] [prompt]
+
+Options:
+  --model, -m NAME      Model name (default: $MINI_CLAUDE_MODEL or gpt-4o)
+  --api-base URL        OpenAI-compatible API base URL (default: $OPENAI_BASE_URL)
+  --yolo, -y            Bypass permission prompts (deny rules still apply)
+  --plan                Plan mode: read-only, write a plan file
+  --accept-edits        Auto-approve file edits
+  --dont-ask            Auto-deny confirmations (CI)
+  --resume [ID]         Resume a REPL session (default id: "repl")
+  --max-turns N         Max agentic turns (default: 50)
+  --record              Write run traces (runs/ JSONL + index) — benchmark/eval use
+  --trace RUN_ID        Render a recorded run trajectory (read-only)
+  --sandbox bwrap       Hard sandbox run_shell via bubblewrap (falls back with warning)
+  -h, --help            Show this help
+
+Examples:
+  mini-claude "fix the bug"
+  mini-claude --yolo "run tests and fix failures"
+"""
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        prog="mini-claude",
-        description="Mini Claude Code — a minimal coding agent",
-        add_help=False,
-    )
-    parser.add_argument("prompt", nargs="*", help="One-shot prompt")
-    parser.add_argument("--yolo", "-y", action="store_true", help="Skip all confirmation prompts")
+    parser = argparse.ArgumentParser(prog="mini-claude", add_help=False)
+    parser.add_argument("prompt", nargs="*", help="One-shot prompt (omit to start REPL)")
+    parser.add_argument("--model", "-m", default=None)
+    parser.add_argument("--api-base", default=None)
+    parser.add_argument("--yolo", "-y", action="store_true")
     parser.add_argument("--plan", action="store_true", help="Plan mode: read-only")
-    parser.add_argument("--accept-edits", action="store_true", help="Auto-approve file edits")
-    parser.add_argument("--dont-ask", action="store_true", help="Auto-deny confirmations (for CI)")
-    parser.add_argument("--thinking", action="store_true", help="Enable extended thinking")
-    parser.add_argument("--model", "-m", default=None, help="Model to use")
-    parser.add_argument("--api-base", default=None, help="OpenAI-compatible API base URL")
-    parser.add_argument("--resume", "-c", nargs="?", const="latest", default=None,
-                        help="Resume last session, or specify a session ID")
-    parser.add_argument("--max-cost", type=float, default=None, help="Max USD spend")
-    parser.add_argument("--max-turns", type=int, default=None, help="Max agentic turns")
-    parser.add_argument("--help", "-h", action="store_true", help="Show help")
+    parser.add_argument("--accept-edits", action="store_true")
+    parser.add_argument("--dont-ask", action="store_true")
+    parser.add_argument("--resume", nargs="?", const="", default=None,
+                        help="Resume a REPL session; optional id, or most recent if empty")
+    parser.add_argument("--max-turns", type=int, default=50)
+    parser.add_argument("--record", action="store_true", help="record run traces")
+    parser.add_argument("--trace", default=None, help="render recorded run")
+    parser.add_argument("--sandbox", choices=["bwrap"], default=None, help="hard sandbox for run_shell")
+
+
+    parser.add_argument("--help", "-h", action="store_true")
     return parser.parse_args()
 
 
-def _resolve_permission_mode(args: argparse.Namespace) -> str:
-    if args.yolo:
-        return "bypassPermissions"
+def resolve_permission_mode(args: argparse.Namespace) -> str:
     if args.plan:
         return "plan"
+    if args.yolo:
+        return "bypassPermissions"
     if args.accept_edits:
         return "acceptEdits"
     if args.dont_ask:
@@ -43,64 +89,156 @@ def _resolve_permission_mode(args: argparse.Namespace) -> str:
     return "default"
 
 
-def _render_help() -> str:
-    return """
-Usage: mini-claude [options] [prompt]
+def build_approval(mode: str):
+    if mode in ("default", "acceptEdits"):
+        return CLIApprovalHandler()
+    return AutoApproveHandler()
 
-Options:
-  --yolo, -y          Skip all confirmation prompts (bypassPermissions mode)
-  --plan              Plan mode: read-only, describe changes without executing
-  --accept-edits      Auto-approve file edits, still confirm dangerous shell
-  --dont-ask          Auto-deny anything needing confirmation (for CI)
-  --thinking          Enable extended thinking (Anthropic + DeepSeek-R1/o1)
-  --model, -m         Model to use (default: claude-opus-4-6, or MINI_CLAUDE_MODEL env)
-  --api-base URL      Use OpenAI-compatible API endpoint (key via env var)
-  --resume, -c [ID]   Resume last session, or specify a session ID
-  --max-cost USD      Stop when estimated cost exceeds this amount
-  --max-turns N       Stop after N agentic turns
-  --help, -h          Show help
 
-REPL commands:
-  /clear              Clear conversation history
-  /plan               Toggle plan mode (read-only <-> normal)
-  /cost               Show token usage and cost
-  /compact            Manually compact conversation
-  /memory             List saved memories
-  /skills             List available skills
-  /<skill-name>       Invoke a skill (e.g. /commit "fix types")
+def build_config(args: argparse.Namespace) -> tuple[AgentConfig, str | None]:
+    model_name = args.model or os.environ.get("MINI_CLAUDE_MODEL", DEFAULT_MODEL)
+    plan_path = None
+    system_prompt = DEFAULT_SYSTEM_PROMPT
+    if args.plan:
+        plan_path = generate_plan_path()
+        system_prompt = DEFAULT_SYSTEM_PROMPT + plan_mode_section(plan_path)
+    return (
+        AgentConfig(
+            model=ModelConfig(name=model_name, api_base=args.api_base),
+            system_prompt=system_prompt,
+            tools=list(DEFAULT_TOOLS),
+            permission_mode=resolve_permission_mode(args),
+        ),
+        plan_path,
+    )
 
-Examples:
-  mini-claude "fix the bug in src/app.ts"
-  mini-claude --yolo "run all tests and fix failures"
-  mini-claude --plan "how would you refactor this?"
-  mini-claude --max-cost 0.50 --max-turns 20 "implement feature X"
-  OPENAI_API_KEY=sk-xxx mini-claude --api-base https://aihubmix.com/v1 --model gpt-4o "hello"
-  mini-claude --resume
-  mini-claude  # starts interactive REPL
-""".strip("\n")
+
+def resolve_resume(args) -> tuple[str, bool]:
+    """--resume 解析：返回 (session_id, resume_flag)。
+
+    - 无 --resume        → (f"s-<时间戳>", False)  每次启动唯一会话 id（互不覆盖）
+    - --resume           → ("", True)             恢复最近一个会话
+    - --resume mytask    → ("mytask", True)       恢复并续存到指定 id
+    """
+    if args.resume is None:
+        return (f"s-{time.strftime('%m%d-%H%M%S')}", False)
+    return (args.resume, True)
 
 
 def run_cli() -> None:
     args = parse_args()
-
     if args.help:
-        print(_render_help())
+        print(HELP)
         return
 
-    permission_mode = _resolve_permission_mode(args)
-    runtime = create_runtime(args, permission_mode=permission_mode)
+    # --trace：只读渲染已记录轨迹，不跑 agent、不连 MCP
+    if args.trace is not None:
+        rec = JsonlRecorder()
+        if not args.trace:
+            # --trace 无 id → 列出最近 10 条供选择
+            rows = rec.list_recent(10)
+            if not rows:
+                Console().print("[yellow]还没有轨迹（先 --record 跑一次）[/yellow]")
+                sys.exit(1)
+            Console().print("[bold cyan]最近轨迹 (--trace <run_id>)[/bold cyan]")
+            for r in reversed(rows):
+                Console().print(
+                    f"  [cyan]{r.get('run_id')}[/cyan]  {r.get('file','?')}  "
+                    f"[dim]{str(r.get('task',''))[:50]}[/dim]"
+                )
+            return
+        path = rec.path_for(args.trace)
+        if not path.is_file():
+            Console().print(f"[red]trace {args.trace} not found (先 --record 跑一次，或 --trace 看列表)[/red]")
+            sys.exit(1)
+        Console().print(render_trajectory_from_file(path))
+        return
+
+    config, plan_path = build_config(args)
+    run_config = RunConfig(max_turns=args.max_turns)
+    presenter = RichPresenter(streaming=True)
+    # MCP：自动发现 .mini-claude/mcp.json（可选能力，缺失不影响启动）
+    mcp_servers = []
+    try:
+        mcp_cfg = discover_mcp_config(Path.cwd())
+        if mcp_cfg:
+            mcp_servers = load_mcp_config(mcp_cfg)
+            if mcp_servers:
+                Console().print(
+                    f"[dim]MCP servers: {', '.join(s.name for s in mcp_servers)}[/dim]"
+                )
+    except Exception as e:
+        Console().print(f"[yellow]MCP config ignored: {e}[/yellow]")
+
+    # --sandbox bwrap：L2 硬沙盒（只读根 + 工作区可写 + 断网）
+    bash_env = None
+    if args.sandbox == "bwrap":
+        if BwrapExecEnv.available():
+            bash_env = BwrapExecEnv(workspace=Path.cwd())
+            Console().print("[dim]run_shell 已启用 bwrap 沙盒（只读根 + 工作区可写 + 断网）[/dim]")
+        else:
+            Console().print("[yellow]bwrap 未安装，回退本地执行（sudo apt install bubblewrap）[/yellow]")
+
+    stats_ledger = StatsLedger()  # 每次启动新 ledger → 重启刷新 token 统计
+    hooks = [ProtectDotenvHook(), StatsHook(stats_ledger, model=config.model.name)]
+    # --record：事件同时喂 Presenter + JsonlRecorder（benchmark/eval 用，默认关）
+    event_sink = presenter
+    if args.record:
+        recorder = JsonlRecorder(launch_id=stats_ledger.launch_id)
+        event_sink = MultiSink(presenter, recorder)
+    loop = create_agent(
+        config=config,
+        run_config=run_config,
+        approval=build_approval(config.permission_mode),
+        presenter=event_sink,
+        delta_sink=presenter.render_delta,
+        rules=load_permission_rules(),
+        hooks=hooks,
+        plan_file=plan_path,
+        mcp_servers=mcp_servers,
+        bash_env=bash_env,
+        stats_ledger=stats_ledger,
+    )
+    loop.stats_ledger = stats_ledger
 
     async def _main() -> None:
-        await runtime.query_engine.initialize_mcp()
-        if runtime.prompt:
-            await runtime.query_engine.chat(runtime.prompt)
-            runtime.query_engine.save_on_exit()
-        else:
-            await run_repl(runtime.query_engine)
-            runtime.query_engine.save_on_exit()
+        # MCP：连接服务器并注册远端工具（失败只警告，不影响 agent 运行）
+        if getattr(loop, "mcp_manager", None) is not None:
+            await attach_mcp_tools(loop)
+        try:
+            if args.prompt:
+                task = " ".join(args.prompt)
+                run = Run(run_id=uuid.uuid4().hex[:12], task=task, cwd=Path.cwd())
+                # --max-turns 只对一次性 CLI 生效（REPL 每轮用默认预算）
+                await loop.run(
+                    run, task, config.system_prompt,
+                    run_config=RunConfig(max_turns=args.max_turns),
+                )
+                if args.record:
+                    Console().print(f"[dim]trace: {run.run_id}[/dim]")
+            else:
+                session_id, resume_flag = resolve_resume(args)
+                await run_repl(
+                    loop, config.system_prompt,
+                    session_id=session_id, resume=resume_flag,
+                    show_trace=args.record,
+                )
+        finally:
+            mgr = getattr(loop, "mcp_manager", None)
+            if mgr is not None:
+                await mgr.close()
+            s = stats_ledger.summary()
+            if s["calls"]:
+                Console().print(
+                    f"[dim]本次会话: {s['calls']} 次调用 | "
+                    f"in {s['prompt_tokens']} / out {s['completion_tokens']} / "
+                    f"total {s['total_tokens']} tokens[/dim]"
+                )
 
     try:
         asyncio.run(_main())
+    except KeyboardInterrupt:
+        Console().print("\n[dim]Bye.[/dim]")
     except Exception as e:
-        print_error(str(e))
+        Console().print(f"\n[red]Error: {e}[/red]")
         sys.exit(1)

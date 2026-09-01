@@ -7,12 +7,13 @@ name = "mini-claude"
 version = "1.0.0"
 description = "A minimal Python coding agent with Claude Code architecture"
 requires-python = ">=3.11"
-license = "MIT"
+license = { text = "MIT" }
 dependencies = [
-    "anthropic>=0.40.0",
     "openai>=1.50.0",
     "rich>=13.0.0",
     "prompt-toolkit>=3.0.0",
+    "mcp>=2.1.1",
+    "pyfiglet>=1.0.4",
 ]
 
 [project.scripts]

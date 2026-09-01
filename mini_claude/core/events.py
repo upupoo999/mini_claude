@@ -1,0 +1,72 @@
+"""Event 事实模型 —— 「刚才发生了什么」。
+
+事件是不可变（frozen）的事实记录，只追加、不修改。
+一次 Run 产生的完整事件流 = 可回放、可评估、可观测的单一事实来源。
+
+注意：
+- Event 只是记录，不改变任何行为（改变行为是 Hook 的职责）
+- Run 不持有事件列表，事件流向 recorder（observability/）
+- 不可变是「约定 + 字段级冻结」：frozen 阻止字段重新赋值，
+  但 dict/list 字段的内部内容仍可修改（浅不可变）。
+  约定：事件创建后任何模块都不得修改其内容。
+"""
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+from .messages import ToolCall
+from .run import RunStatus
+
+
+@dataclass(frozen=True, kw_only=True)
+class Event:
+    """所有事件的基类。kw_only=True 避免继承时的字段顺序问题。"""
+    run_id: str
+    timestamp: float = field(default_factory=time.time)
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunStarted(Event):
+    task: str
+    cwd: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelCallStarted(Event):
+    """模型调用开始（本轮请求发出前）。"""
+
+
+@dataclass(frozen=True, kw_only=True)
+class ModelCallCompleted(Event):
+    """模型调用完成，携带返回内容。"""
+    content: str | None
+    tool_calls: tuple[ToolCall, ...] = ()
+    finish_reason: str | None = None
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolCallStarted(Event):
+    """工具调用开始（执行前）。"""
+    call_id: str
+    name: str
+    args: dict[str, Any]
+
+
+@dataclass(frozen=True, kw_only=True)
+class ToolCallCompleted(Event):
+    """工具调用完成，携带执行结果。"""
+    call_id: str
+    name: str
+    ok: bool
+    result: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class RunCompleted(Event):
+    """Run 结束（completed / failed / aborted 都走这里，status 记录具体结局）。"""
+    status: RunStatus
+    error: str | None = None

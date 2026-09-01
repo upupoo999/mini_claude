@@ -1,0 +1,58 @@
+"""SessionManager —— 消息历史 owner。
+
+loop 通过它追加消息；snapshot/rollback 用于中断回滚（旧 chat() 的快照逻辑搬来）。
+"""
+from __future__ import annotations
+
+from mini_claude.core.messages import (
+    AssistantMessage,
+    Message,
+    SystemMessage,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
+
+
+class SessionManager:
+    def __init__(self, system_prompt: str = ""):
+        self._history: list[Message] = []
+        if system_prompt:
+            self._history.append(SystemMessage(content=system_prompt))
+
+    @property
+    def history(self) -> list[Message]:
+        return self._history
+
+    @property
+    def message_count(self) -> int:
+        return len(self._history)
+
+    def restore(self, messages: list[Message]) -> None:
+        """从磁盘恢复历史（resume）：直接替换 canonical 历史。
+
+        调用方负责：传入的 messages 应含 system 消息（save 时保存的）。
+        """
+        self._history = list(messages)
+
+    def replace(self, messages: list[Message]) -> None:
+        """替换历史（/restore 回滚用）：与 restore 同义，语义更明确。"""
+        self._history = list(messages)
+
+    def add_user(self, content: str) -> None:
+        self._history.append(UserMessage(content=content))
+
+    def add_assistant(self, content: str | None, tool_calls: list[ToolCall] | None = None) -> None:
+        self._history.append(AssistantMessage(content=content, tool_calls=tool_calls))
+
+    def add_tool(self, tool_call_id: str, content: str) -> None:
+        self._history.append(ToolMessage(tool_call_id=tool_call_id, content=content))
+
+    # ── 中断回滚 ────────────────────────────────────────────
+
+    def snapshot(self) -> int:
+        """返回当前位置，用于回滚。"""
+        return len(self._history)
+
+    def rollback(self, position: int) -> None:
+        self._history = self._history[:position]

@@ -17,3 +17,11 @@ venv/
 
 # Project
 .mini-claude/
+
+# Docs (local planning docs, not tracked)
+docs/
+
+# Eval (runtime artifacts, not source)
+bench-results/
+logs/
+.pytest*/
