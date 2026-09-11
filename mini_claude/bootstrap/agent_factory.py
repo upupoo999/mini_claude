@@ -25,7 +25,7 @@ from mini_claude.tools.builtin.skill import SkillLibrary, make_read_skill_tool
 from mini_claude.execution import ExecutionEnv
 from mini_claude.tools.checkpoint import CheckpointManager
 from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, PermissionRule, ToolCapabilities
+from mini_claude.tools.permissions import DefaultPermissionPolicy, PermissionRule
 from mini_claude.tools.mcp import (
     MCPServerConfig,
     MCPManager,
@@ -55,14 +55,6 @@ def _build_assembler(
     if skill_library is not None:
         assembler.add_source(SkillSource(skill_library))  # 技能列表常驻
     return assembler
-
-
-def _build_capabilities(registry: ToolRegistry) -> dict[str, ToolCapabilities]:
-    """从注册的内置工具提取能力元数据（供权限策略读取）。"""
-    caps: dict[str, ToolCapabilities] = {}
-    for name, tool in registry._tools.items():
-        caps[name] = tool.capabilities
-    return caps
 
 
 def create_agent(
@@ -100,7 +92,7 @@ def create_agent(
     policy = DefaultPermissionPolicy(
         mode=config.permission_mode,
         rules=rules or [],
-        capabilities=_build_capabilities(registry),
+        capabilities=registry.capabilities(),
     )
     if config.permission_mode == "plan" and plan_file:
         policy.set_plan_file(plan_file)

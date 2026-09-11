@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 from .base import BuiltinTool
+from .permissions import ToolCapabilities
 
 
 class ToolRegistry:
@@ -29,3 +30,13 @@ class ToolRegistry:
         """
         tool = self._tools.get(name)
         return bool(tool and getattr(tool, "capabilities", None) and tool.capabilities.concurrency_safe)
+
+    # ── 公共只读接口（外部不要读 _tools）────────────────────
+
+    def iter_tools(self) -> list[BuiltinTool]:
+        """全部已注册工具（按注册顺序），含运行期动态注册的 MCP 工具。"""
+        return list(self._tools.values())
+
+    def capabilities(self) -> dict[str, ToolCapabilities]:
+        """工具名 → 能力元数据（供权限策略 / 展示使用）。"""
+        return {name: tool.capabilities for name, tool in self._tools.items()}

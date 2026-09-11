@@ -321,7 +321,7 @@ def _cmd_mcp(loop, line: str) -> bool:
     if registry is None:
         _console.print("[yellow]no tool registry[/yellow]")
         return True
-    tools = [t for t in registry._tools.values() if t.name.startswith("mcp__")]
+    tools = [t for t in registry.iter_tools() if t.name.startswith("mcp__")]
     if not tools:
         _console.print("[dim]no MCP servers connected[/dim]")
         _console.print("[dim]  add servers in .mini_claude/mcp.json and restart[/dim]")
