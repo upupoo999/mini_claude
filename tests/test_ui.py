@@ -209,6 +209,110 @@ class TestRunAbortRendering(unittest.TestCase):
         self.assertNotIn("—", out)
 
 
+class TestReplEmptyInput(unittest.IsolatedAsyncioTestCase):
+    """回归：空回车不能把 REPL 关掉（实测误触 Enter 就退出了会话）。"""
+
+    async def test_empty_enter_does_not_quit(self):
+        from mini_claude.entrypoints import repl
+        from mini_claude.session.manager import SessionManager
+
+        tasks = []
+
+        class FakeLoop:
+            model_name = "mock"
+            permission_mode = "default"
+            _policy = None
+            stats_ledger = None
+
+            def __init__(self):
+                self.session = SessionManager("")
+
+            async def run(self, run, task, prompt, session=None, run_config=None):
+                tasks.append(task)
+                self.session.add_user(task)
+
+        answers = iter(["", "   ", "做点事"])
+
+        def fake_input(_prompt=""):
+            try:
+                return next(answers)
+            except StopIteration:
+                raise EOFError
+
+        with mock.patch.object(repl, "_HAS_PT", False), \
+             mock.patch.object(repl, "render_logo"), \
+             mock.patch.object(repl, "save_session"), \
+             mock.patch.object(repl, "load_session", return_value=None), \
+             mock.patch.object(repl._console, "print"), \
+             mock.patch("builtins.input", side_effect=fake_input):
+            await repl.run_repl(FakeLoop(), "sys")
+
+        # 两次空回车之后，第三句仍然被执行 → 说明前面没退出
+        self.assertEqual(tasks, ["做点事"])
+
+
+class TestReplExitKeys(unittest.IsolatedAsyncioTestCase):
+    """退出键：Ctrl+C 一次即退（对齐 Codex）；Ctrl+D 在终端里不再退出；管道 EOF 仍结束。"""
+
+    async def _run(self, answers, *, tty):
+        from mini_claude.entrypoints import repl
+        from mini_claude.session.manager import SessionManager
+
+        tasks = []
+
+        class FakeLoop:
+            model_name = "mock"
+            permission_mode = "default"
+            _policy = None
+            stats_ledger = None
+
+            def __init__(self):
+                self.session = SessionManager("")
+
+            async def run(self, run, task, prompt, session=None, run_config=None):
+                tasks.append(task)
+                self.session.add_user(task)
+
+        queue = iter(answers)
+
+        def fake_input(_prompt=""):
+            try:
+                nxt = next(queue)
+            except StopIteration:
+                raise EOFError
+            if isinstance(nxt, type) and issubclass(nxt, BaseException):
+                raise nxt
+            return nxt
+
+        # 必须在 patch 生效的 with 里 await：协程体是在 await 时才执行的
+        with mock.patch.object(repl, "_HAS_PT", False), \
+             mock.patch.object(repl, "_stdin_is_tty", return_value=tty), \
+             mock.patch.object(repl, "render_logo"), \
+             mock.patch.object(repl, "save_session"), \
+             mock.patch.object(repl, "load_session", return_value=None), \
+             mock.patch.object(repl._console, "print"), \
+             mock.patch("builtins.input", side_effect=fake_input):
+            await repl.run_repl(FakeLoop(), "sys")
+        return tasks
+
+    async def test_ctrl_c_exits_immediately(self):
+        tasks = await self._run([KeyboardInterrupt, "不该被执行"], tty=True)
+        self.assertEqual(tasks, [])          # 一次 Ctrl+C 就退出了
+
+    async def test_ctrl_d_at_tty_does_not_exit(self):
+        tasks = await self._run([EOFError, "做点事", "exit"], tty=True)
+        self.assertEqual(tasks, ["做点事"])   # Ctrl+D 之后还能继续用
+
+    async def test_eof_on_pipe_exits(self):
+        """管道/重定向：EOF = 输入真的没了，必须结束（否则会空转）。"""
+        tasks = await self._run(["做点事"], tty=False)
+        self.assertEqual(tasks, ["做点事"])
+
+    async def test_exit_command(self):
+        tasks = await self._run(["/exit", "不该被执行"], tty=True)
+        self.assertEqual(tasks, [])
+
+
 class TestReplSurvivesRunAbort(unittest.IsolatedAsyncioTestCase):
     """回归：保护性中止（预算/超时）不能把整个 REPL 带崩 —— 必须回到提示符，下一轮还能跑。
 

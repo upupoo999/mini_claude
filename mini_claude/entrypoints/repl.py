@@ -48,7 +48,7 @@ _console = Console()
 _COMMANDS = [
     "/help", "/compact", "/history", "/restore", "/undo", "/stats", "/status",
     "/resume", "/mcp", "/skill", "/verbose", "/mode", "/plan", "/execute",
-    "/revise", "/cancel", "/plan-path", "exit",
+    "/revise", "/cancel", "/plan-path", "/exit", "exit",
 ]
 
 def _print_help() -> None:
@@ -56,7 +56,7 @@ def _print_help() -> None:
     sections = [
         ("Session", [
             ("/resume", "列出项目会话（按时间倒排 + 首条消息），输入序号进入；--resume 无参=最近"),
-            ("exit", "退出 REPL"),
+            ("/exit", "退出 REPL（等价：直接输入 exit / Ctrl+C）"),
         ]),
         ("Context", [
             ("/compact", "手动压缩上下文：保留最近轮 + 归档快照"),
@@ -109,6 +109,14 @@ def _suggest_command(line: str) -> str:
     if matches and matches[0] != word:
         return f"（你是不是想输入 /{matches[0]}？）"
     return ""
+
+
+def _stdin_is_tty() -> bool:
+    """stdin 是不是交互终端。抽成函数是为了可测（sys.stdin 是 C 对象，没法 patch 方法）。"""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):
+        return False
 
 
 def _looks_like_command(line: str) -> bool:
@@ -582,11 +590,24 @@ async def run_repl(
                 line = (await ps.prompt_async(prompt_text)).strip()
             else:
                 line = input(prompt_text).strip()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError:
+            # Ctrl+D 不再退出（退出统一用 Ctrl+C / /exit）。
+            # 例外：stdin 不是终端（管道 / 重定向）时 EOF 代表输入真的没了，必须结束，
+            # 否则会变成空转的死循环。
+            if not _stdin_is_tty():
+                break
+            _console.print("[dim](Ctrl+D 不退出；退出用 Ctrl+C 或 /exit)[/dim]")
+            continue
+        except KeyboardInterrupt:
+            # Ctrl+C：一次即退出会话（对齐 Codex）。
+            # 注意：运行中的 Ctrl+C 不是这条路径 —— 那边由 _InterruptWatcher 中断当前 Run。
             print()
             break
 
-        if not line or line == "exit":
+        # 空回车 = 什么都没输入 → 重新提示（不能当成退出：实测很容易误触就把会话关了）
+        if not line:
+            continue
+        if line in ("exit", "/exit"):
             break
 
         # ── plan 命令（需要触发 run 的：/plan /revise /execute）──
