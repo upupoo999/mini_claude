@@ -221,6 +221,33 @@ class TestCliConfigWiring(unittest.TestCase):
         self.assertIn("配置缺失啦", str(printed.call_args))
 
 
+class TestCliTraceArg(unittest.TestCase):
+    """`--trace` 必须能单独使用（不带 id = 列出最近轨迹），别被 argparse 拦下。"""
+
+    def _parse(self, argv):
+        from mini_claude.entrypoints import cli
+
+        with mock.patch.object(sys, "argv", ["mini-claude", *argv]):
+            return cli.parse_args()
+
+    def test_absent_trace_is_none(self):
+        """没给 --trace → 普通运行。"""
+        self.assertIsNone(self._parse([]).trace)
+
+    def test_bare_trace_is_empty_string(self):
+        """`--trace` 单独出现 → ""，即 cli.run_cli 里「列出最近轨迹」的分支。"""
+        self.assertEqual(self._parse(["--trace"]).trace, "")
+
+    def test_trace_with_run_id(self):
+        self.assertEqual(self._parse(["--trace", "abc123"]).trace, "abc123")
+
+    def test_bare_trace_before_flag(self):
+        """`--trace --record`：--record 是选项，不该被当成 trace 的值。"""
+        args = self._parse(["--trace", "--record"])
+        self.assertEqual(args.trace, "")
+        self.assertTrue(args.record)
+
+
 class TestEventSchemaVersion(unittest.TestCase):
     """轨迹格式版本：存在、是正整数、语义上可比较（读方据此判断能否解析）。"""
 

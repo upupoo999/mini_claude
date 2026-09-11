@@ -46,7 +46,7 @@ Options:
   --max-turns N         Max agentic turns (default: 50)
   --timeout SECONDS     Wall-clock limit for one run (0 = unlimited, default: 1800)
   --record              Write run traces (runs/ JSONL + index) — benchmark/eval use
-  --trace RUN_ID        Render a recorded run trajectory (read-only)
+  --trace [RUN_ID]      Render a recorded run; omit RUN_ID to list recent runs
   --sandbox bwrap       Hard sandbox run_shell via bubblewrap (falls back with warning)
   -h, --help            Show this help
 
@@ -71,7 +71,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", type=float, default=None,
                         help="Wall-clock limit for one run in seconds (0 = unlimited; default: 1800)")
     parser.add_argument("--record", action="store_true", help="record run traces")
-    parser.add_argument("--trace", default=None, help="render recorded run")
+    parser.add_argument(
+        "--trace", nargs="?", const="", default=None,
+        help="render recorded run; no RUN_ID = list recent runs",
+    )
     parser.add_argument("--sandbox", choices=["bwrap"], default=None, help="hard sandbox for run_shell")
 
 
