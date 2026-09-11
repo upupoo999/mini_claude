@@ -209,6 +209,66 @@ class ContextSource(Protocol):
     async def collect(self, task: str, history: list[Message]) -> list[ContextItem]: ...
 
 
+# ── loop 的协作对象（runtime/loop.py 只按这几个协议调用） ────────────────
+# 粒度和上面的「角色能力」协议（ModelProvider / Tool / Hook ...）不同：
+# 这里描述的是「主循环要求某个协作对象长什么样」，只包含 loop 真正调用的成员。
+# 实现类通过结构化满足（不继承），由 bootstrap 注入；新增/删除方法会被
+# tests/test_runtime_contracts.py 的契约断言发现。
+
+
+class ContextProvider(Protocol):
+    """上下文组装契约：给出「这一轮真正发给模型的消息」。
+
+    与 `ContextSource` 的区别：`ContextSource` 是**一个来源**（`collect()` 拿注入项），
+    `ContextProvider` 是**组装层**（把历史 + 各来源 + 压缩结果合成最终消息列表）。
+
+    实现：`context/assembler.ContextAssembler`；由 bootstrap 注入。
+    """
+    async def assemble(self, history: list[Message], task: str = "") -> list[Message]: ...
+
+
+class SessionView(Protocol):
+    """主循环对「会话」的最小要求：读历史 + 追加三种消息。
+
+    只含 loop 真正调用的成员；`replace` / `restore` / `rollback` / `snapshot`
+    由 entrypoints 使用，不属于本协议。
+    实现：`session/manager.SessionManager`。
+    """
+    @property
+    def history(self) -> list[Message]: ...
+    def add_user(self, content: str) -> None: ...
+    def add_assistant(
+        self, content: str | None, tool_calls: list[ToolCall] | None = None
+    ) -> None: ...
+    def add_tool(self, tool_call_id: str, content: str) -> None: ...
+
+
+# 会话工厂：入参 system_prompt，返回一个空会话。
+# loop 不再自己 new SessionManager，具体实现由 bootstrap 以本类型注入。
+SessionFactory = Callable[[str], SessionView]
+
+
+class ToolRunner(Protocol):
+    """工具执行契约：loop 只要求「能按名字跑一个工具并给出结果」。
+
+    权限检查与审批**不在**本协议内——它们是 loop 的直接步骤（核心行为，不可关闭）。
+    实现：`tools/executor.ToolExecutor`（构造参数如 checkpoints 不进入协议）。
+    """
+    async def execute(self, name: str, args: dict, ctx: ToolContext) -> ToolResult: ...
+
+
+class ToolCatalog(Protocol):
+    """工具查询契约：按名字取工具 / 按名单过滤 / 能否并发。
+
+    只定义 loop 用到的方法；注册（`register`）与元数据遍历（`iter_tools` /
+    `capabilities`）属于 bootstrap / entrypoints，不在本协议里。
+    实现：`tools/registry.ToolRegistry`。
+    """
+    def get(self, name: str) -> Tool | None: ...
+    def list_enabled(self, names: list[str]) -> list[Tool]: ...
+    def is_parallel_safe(self, name: str) -> bool: ...
+
+
 @dataclass(frozen=True)
 class HookToolDecision:
     """PreToolUse 式钩子返回：拦截或放行（可带改写后的参数）。
@@ -220,6 +280,5 @@ class HookToolDecision:
     action: Literal["allow", "deny"]
     reason: str | None = None
     updated_args: dict[str, Any] | None = None
-
 
 
