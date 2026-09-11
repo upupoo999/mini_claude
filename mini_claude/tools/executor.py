@@ -1,10 +1,12 @@
 """ToolExecutor —— 工具执行入口。
 
-职责：前置检查（读前检查）→ 查找工具 → 执行 → 结果规范化（截断）。
-出错返回带 is_error 的 ToolResult，不抛异常（模型能读到错误自己调整）。
+职责：前置检查（读前检查）→ 查找工具 → 执行（含超时兜底）→ 结果规范化（截断）。
+出错返回带 is_error 的 ToolResult，不抛异常（模型能读到错误自己调整）；
+唯一的例外是 `asyncio.CancelledError`（取消必须穿透，见 W3-T4）。
 """
 from __future__ import annotations
 
+import asyncio
 import os
 from pathlib import Path
 
@@ -108,9 +110,22 @@ class ToolExecutor:
         if tool is None:
             return ToolResult(ok=False, is_error=True, output=f"Unknown tool: {name}")
 
-        # ③ 执行
+        # ③ 执行（工具级超时兜底：能力元数据声明，None = 不设限）
+        caps = getattr(tool, "capabilities", None)
+        timeout_s = getattr(caps, "timeout_s", None)
         try:
-            result = await tool.run(args, ctx)
+            result = await asyncio.wait_for(tool.run(args, ctx), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            # 注意：3.11+ 里 asyncio.TimeoutError 就是内置 TimeoutError（Exception 子类），
+            # 必须排在 except Exception 之前，否则会被吞成不可读的 ToolError
+            # 能力超时是硬上限：模型通过 args 加大 timeout 也不能越过它（避免挂死）。
+            return ToolResult(
+                ok=False, is_error=True,
+                output=(
+                    f"Tool '{name}' timed out after {timeout_s:g}s "
+                    "(tool limit). Try a different approach."
+                ),
+            )
         except Exception as e:
             return ToolResult(
                 ok=False, is_error=True,

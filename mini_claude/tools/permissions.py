@@ -42,6 +42,7 @@ class ToolCapabilities:
     plan_safe: bool = False          # plan 模式下可用
     is_destructive: bool = False     # 破坏性 → 默认 ask
     concurrency_safe: bool = False   # 可并行执行
+    timeout_s: float | None = None   # 单次调用超时（None = 不设限；由 executor 强制执行）
 
 
 # ═══════════════════════════════════════════════════════════════

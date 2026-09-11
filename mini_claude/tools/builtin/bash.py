@@ -35,6 +35,8 @@ def make_bash_tool(env: ExecutionEnv | None = None) -> BuiltinTool:
             },
             "required": ["command"],
         },
-        capabilities=ToolCapabilities(),
+        # 外层兜底 60s：工具内 args.timeout（默认 30s）先触发，给出更精确的消息；
+        # 这一层防的是"内层失效/被绕过"，以及统一 executor 的超时语义（W3-T4）。
+        capabilities=ToolCapabilities(timeout_s=60.0),
         _run=_run,
     )

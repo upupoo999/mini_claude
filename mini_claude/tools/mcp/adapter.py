@@ -20,12 +20,21 @@ from .client import MCPConnection, MCPManager, RemoteToolInfo
 
 logger = logging.getLogger(__name__)
 
+#: 远端工具的兜底超时：MCP server 可能永远不返回，没有兜底就会挂死整个 Run（W3-T4）
+MCP_TOOL_TIMEOUT_S = 60.0
+
 
 def _capabilities(read_only: bool) -> ToolCapabilities:
     if read_only:
-        return ToolCapabilities(read_only=True, plan_safe=True, concurrency_safe=True)
+        return ToolCapabilities(
+            read_only=True, plan_safe=True, concurrency_safe=True,
+            timeout_s=MCP_TOOL_TIMEOUT_S,
+        )
     # 未知副作用 → 保守：不自动放行（fail-closed）
-    return ToolCapabilities(read_only=False, plan_safe=False, concurrency_safe=False)
+    return ToolCapabilities(
+        read_only=False, plan_safe=False, concurrency_safe=False,
+        timeout_s=MCP_TOOL_TIMEOUT_S,
+    )
 
 
 class MCPToolAdapter:
