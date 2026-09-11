@@ -12,7 +12,10 @@ from dataclasses import dataclass
 class RunConfig:
     max_turns: int = 50              # 单次运行最大 agentic 轮数（防死循环）
     max_tokens: int | None = None    # 总 token 上限（input + output）
-    timeout_s: float | None = None   # 超时上限
+    # 单个 Run（一次用户请求）的墙钟上限：默认 30 分钟。
+    # None = 不限；审批等待不计入（见 runtime/loop.py 的 _DeadlineGuard）。
+    # 依据：仓库内 SWE 评测单测 900s/1200s、eval/runner 120s —— 1800s 足够宽松又能防挂死。
+    timeout_s: float | None = 1800.0
     trace: bool = True               # 是否记录事件流（JSONL）
 
     # ── 上下文压缩配置（1M 窗口，分级触发）──

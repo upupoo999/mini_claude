@@ -44,6 +44,7 @@ Options:
   --dont-ask            Auto-deny confirmations (CI)
   --resume [ID]         Resume a REPL session (default id: "repl")
   --max-turns N         Max agentic turns (default: 50)
+  --timeout SECONDS     Wall-clock limit for one run (0 = unlimited, default: 1800)
   --record              Write run traces (runs/ JSONL + index) — benchmark/eval use
   --trace RUN_ID        Render a recorded run trajectory (read-only)
   --sandbox bwrap       Hard sandbox run_shell via bubblewrap (falls back with warning)
@@ -67,6 +68,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--resume", nargs="?", const="", default=None,
                         help="Resume a REPL session; optional id, or most recent if empty")
     parser.add_argument("--max-turns", type=int, default=50)
+    parser.add_argument("--timeout", type=float, default=None,
+                        help="Wall-clock limit for one run in seconds (0 = unlimited; default: 1800)")
     parser.add_argument("--record", action="store_true", help="record run traces")
     parser.add_argument("--trace", default=None, help="render recorded run")
     parser.add_argument("--sandbox", choices=["bwrap"], default=None, help="hard sandbox for run_shell")
@@ -113,6 +116,21 @@ def build_config(
         ),
         plan_path,
     )
+
+
+def resolve_run_config(args: argparse.Namespace) -> RunConfig:
+    """从 CLI 参数组装 RunConfig。
+
+    `--timeout` 只在显式给出时覆盖默认值：
+    - 不传       → 用 RunConfig 默认（1800s）
+    - --timeout 0 → 不限（None）
+    - --timeout N → N 秒
+    """
+    kwargs: dict = {"max_turns": args.max_turns}
+    timeout = getattr(args, "timeout", None)
+    if timeout is not None:
+        kwargs["timeout_s"] = None if timeout <= 0 else float(timeout)
+    return RunConfig(**kwargs)
 
 
 def resolve_resume(args) -> tuple[str, bool]:
@@ -173,7 +191,7 @@ def run_cli() -> None:
         # 配置问题是最常见的启动失败：给一句人话，不要甩堆栈
         Console().print(f"[red]{e}[/red]")
         sys.exit(1)
-    run_config = RunConfig(max_turns=args.max_turns)
+    run_config = resolve_run_config(args)
     presenter = RichPresenter(streaming=True)
     # MCP：自动发现 .mini_claude/mcp.json（可选能力，缺失不影响启动）
     mcp_servers = []
@@ -229,7 +247,7 @@ def run_cli() -> None:
                 # --max-turns 只对一次性 CLI 生效（REPL 每轮用默认预算）
                 await loop.run(
                     run, task, config.system_prompt,
-                    run_config=RunConfig(max_turns=args.max_turns),
+                    run_config=resolve_run_config(args),
                 )
                 if args.record:
                     Console().print(f"[dim]trace: {run.run_id}[/dim]")

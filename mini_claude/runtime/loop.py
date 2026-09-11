@@ -26,7 +26,7 @@ from mini_claude.core.events import (
     ToolCallCompleted,
     ToolCallStarted,
 )
-from mini_claude.core.messages import ToolCall
+from mini_claude.core.messages import AssistantMessage, Message, ToolCall, ToolMessage
 from mini_claude.core.protocols import (
     Delta,
     ApprovalHandler,
@@ -83,6 +83,8 @@ class AgentLoop:
         self._event_sink = event_sink
         self._delta_sink = delta_sink
         self.session: SessionView | None = None  # 最近一次运行的会话（测试/观察用）
+        # 运行级超时的可暂停期限（审批等待不计入墙钟，见 _DeadlineGuard）
+        self._deadline = _DeadlineGuard()
 
     def add_tool(self, tool: Tool) -> None:
         """运行期注册并启用一个工具（MCP 动态接入的唯一入口）。
@@ -134,24 +136,38 @@ class AgentLoop:
 
         state = RunState(run)
         state.mark_running()
-        budget = BudgetGuard(run_config or self._run_config)   # 单次运行可覆盖（REPL 忽略 --max-turns）
+        effective_config = run_config or self._run_config      # 单次运行可覆盖（REPL 忽略 --max-turns）
+        budget = BudgetGuard(effective_config)
         tools = self._registry.list_enabled(self._tool_names)
+        limit = effective_config.timeout_s
 
         self._emit(RunStarted(run_id=run.run_id, task=task, cwd=str(run.cwd)))
 
         try:
-            final = await self._agentic_loop(session, state, budget, run, tools, task)
+            if limit is not None and limit > 0:
+                # 运行级超时：单个 Run 的墙钟上限（不是整个 REPL 会话）。
+                # asyncio.timeout 到点会让当前 await 抛 CancelledError，再转成 TimeoutError。
+                async with asyncio.timeout(limit) as cm:
+                    self._deadline.attach(cm)
+                    try:
+                        final = await self._agentic_loop(session, state, budget, run, tools, task)
+                    finally:
+                        self._deadline.detach()
+            else:
+                final = await self._agentic_loop(session, state, budget, run, tools, task)
+        except (TimeoutError, asyncio.TimeoutError) as e:
+            reason = f"run timeout ({limit:g}s)"
+            await self._finish_aborted(session, run, state, reason)
+            raise RunAborted(reason) from e
         except RunAborted as e:
-            state.mark_aborted()
-            self._emit(RunCompleted(run_id=run.run_id, status=RunStatus.ABORTED, error=str(e)))
-            await self._hooks.on_run_end(run, RunStatus.ABORTED)
+            await self._finish_aborted(session, run, state, str(e))
             raise
         except asyncio.CancelledError:
-            state.mark_aborted()
-            self._emit(RunCompleted(run_id=run.run_id, status=RunStatus.ABORTED, error="interrupted"))
-            await self._hooks.on_run_end(run, RunStatus.ABORTED)
+            await self._finish_aborted(session, run, state, "interrupted")
             raise
         except Exception as e:
+            # 意外异常同样可能留下"半截的工具调用"，历史修复对所有中止路径都要做
+            self._repair_history(session, f"aborted: {type(e).__name__}")
             state.mark_failed(str(e))
             self._emit(RunCompleted(run_id=run.run_id, status=RunStatus.FAILED, error=str(e)))
             await self._hooks.on_run_end(run, RunStatus.FAILED)
@@ -161,6 +177,47 @@ class AgentLoop:
         self._emit(RunCompleted(run_id=run.run_id, status=RunStatus.COMPLETED))
         await self._hooks.on_run_end(run, RunStatus.COMPLETED)
         return final
+
+    # ── 中止收尾（所有中止路径共用）──────────────────────────
+
+    def _repair_history(self, session: SessionView, note: str) -> int:
+        """给没有配对结果的 tool_call 补一条"已中止"结果，返回补了几条（幂等）。
+
+        为什么必须补而不是删：assistant 消息带着 tool_calls 已经进了历史，
+        而模型接口要求每个 tool_call 都有对应结果 —— 缺一条下一次请求就会失败。
+        补一条"已中止"既恢复了配对，也告诉模型上次没跑完。
+        """
+        answered = {
+            m.tool_call_id for m in session.history if isinstance(m, ToolMessage)
+        }
+        missing = [
+            tc.id
+            for m in session.history
+            if isinstance(m, AssistantMessage) and m.tool_calls
+            for tc in m.tool_calls
+            if tc.id not in answered
+        ]
+        for call_id in missing:
+            session.add_tool(call_id, note)
+        return len(missing)
+
+    async def _finish_aborted(
+        self,
+        session: SessionView,
+        run: Run,
+        state: RunState,
+        reason: str,
+    ) -> None:
+        """保护性中止的统一收尾：修历史 → 标记状态 → 发事件 → 通知 hook。
+
+        - 修历史放最前：保证无论后续哪一步出问题，历史都是可继续使用的
+        - `RunCompleted` 只在这里发一次（它也是 Presenter 停止流式的信号）
+        - 进程组回收由 execution 层完成（W3-T3），此处只做会话/事件层收尾
+        """
+        self._repair_history(session, f"aborted: {reason}")
+        state.mark_aborted()
+        self._emit(RunCompleted(run_id=run.run_id, status=RunStatus.ABORTED, error=reason))
+        await self._hooks.on_run_end(run, RunStatus.ABORTED)
 
     async def _agentic_loop(
         self,
@@ -293,7 +350,14 @@ class AgentLoop:
                 reason=decision.reason, denied_by="policy",
             )
         if decision.action == "ask":
-            if not await self._approval.ask(decision, tool, args):
+            # 审批要问人：人在思考的时间不该算进运行级墙钟（否则"想久了"会被判超时）。
+            # 暂停必须包在进入 await 之前 —— 既覆盖阻塞式 input()，也覆盖异步等待。
+            self._deadline.pause()
+            try:
+                allowed = await self._approval.ask(decision, tool, args)
+            finally:
+                self._deadline.resume()
+            if not allowed:
                 note = getattr(self._approval, "last_note", "") or ""
                 reason = "User denied this action."
                 if note:
@@ -358,3 +422,51 @@ class _ToolCallPlan:
 
 class RunAborted(Exception):
     """因预算/重复拒绝等原因提前终止（保护性中止，不是错误）。"""
+
+
+#: 期限暂停期间把 deadline 推到多远（1 天，够用且不会溢出）
+_FAR_FUTURE_S = 86_400.0
+
+
+class _DeadlineGuard:
+    """运行级超时的「可暂停期限」：审批等待不计入墙钟。
+
+    `asyncio.timeout()` 是单向的一次性期限，没法直接"扣掉"某一段耗时；
+    问人的时间不算 agent 的账，所以暂停/恢复时显式平移期限。
+    两个容易写错的地方：
+    - 必须在**进入审批 await 之前**暂停（否则阻塞式 input() 期间期限已经到期）
+    - 恢复时要基于"暂停前的原期限 + 实际等待"，而不是被推远后的值
+    """
+
+    def __init__(self) -> None:
+        self._cm = None
+        self._paused_at: float | None = None
+        self._paused_when: float | None = None
+
+    def attach(self, cm) -> None:
+        self._cm = cm
+
+    def detach(self) -> None:
+        self._cm = None
+        self._paused_at = None
+        self._paused_when = None
+
+    def pause(self) -> None:
+        if self._cm is None or self._paused_at is not None:
+            return
+        when = self._cm.when()
+        if when is None:      # 没有生效的期限（未设 timeout）
+            return
+        self._paused_at = asyncio.get_running_loop().time()
+        self._paused_when = when
+        self._cm.reschedule(self._paused_at + _FAR_FUTURE_S)
+
+    def resume(self) -> None:
+        if self._cm is None or self._paused_at is None:
+            return
+        waited = asyncio.get_running_loop().time() - self._paused_at
+        when = self._paused_when
+        self._paused_at = None
+        self._paused_when = None
+        if when is not None:
+            self._cm.reschedule(when + waited)
