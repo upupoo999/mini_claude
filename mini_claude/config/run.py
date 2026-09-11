@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 @dataclass
 class RunConfig:
-    max_turns: int = 50              # 单次运行最大 agentic 轮数（防死循环）
+    max_turns: int = 2              # 单次运行最大 agentic 轮数（防死循环）
     max_tokens: int | None = None    # 总 token 上限（input + output）
     # 单个 Run（一次用户请求）的墙钟上限：默认 30 分钟。
     # None = 不限；审批等待不计入（见 runtime/loop.py 的 _DeadlineGuard）。

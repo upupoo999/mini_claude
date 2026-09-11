@@ -194,16 +194,21 @@ class RichPresenter:
                 self._console.print(_result_panel("    " + _preview(event.result.strip()), "dim"))  # 默认折叠
         elif isinstance(event, RunCompleted):
             self._stop_stream()
-            self._render_completed(event.status)
+            self._render_completed(event.status, event.error)
 
     def set_verbose(self, on: bool) -> None:
         """/verbose：展开/折叠工具结果。"""
         self._show_results = on
 
-    def _render_completed(self, status: RunStatus) -> None:
+    def _render_completed(self, status: RunStatus, error: str | None = None) -> None:
+        """收尾行：aborted / failed 带上原因（原因文案可能含 [ ]，用 Text 防 MarkupError）。"""
         value = status.value
         color = {"completed": "green", "aborted": "yellow", "failed": "red"}.get(value, "white")
-        self._console.print(f"\n[bold {color}]■ {value}[/bold {color}]")
+        line = Text(f"■ {value}", style=f"bold {color}")
+        if error:
+            line.append(f" — {error}", style=color)
+        self._console.print()
+        self._console.print(line)
 
 
 def _result_panel(text: str, color: str) -> Text:

@@ -23,6 +23,7 @@ from mini_claude.runtime.hooks import ProtectDotenvHook
 from mini_claude.config.agent import AgentConfig
 from mini_claude.config.loader import ConfigError, load_model_config
 from mini_claude.config.migrate import migrate_legacy_root
+from mini_claude.runtime.loop import RunAborted
 from mini_claude.config.paths import StoragePaths
 from mini_claude.config.run import RunConfig
 from mini_claude.core.run import Run
@@ -277,6 +278,10 @@ def run_cli() -> None:
         asyncio.run(_main())
     except KeyboardInterrupt:
         Console().print("\n[dim]Bye.[/dim]")
+    except RunAborted:
+        # 保护性中止（预算/超时）：Presenter 已经打了 "■ aborted — 原因"，
+        # 这不是崩溃，别再用 "Error:" 甩一行；退出码 1 让脚本能区分"没跑完"。
+        sys.exit(1)
     except Exception as e:
         Console().print(f"\n[red]Error: {e}[/red]")
         sys.exit(1)

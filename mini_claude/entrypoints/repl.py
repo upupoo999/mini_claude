@@ -24,6 +24,7 @@ from mini_claude.transport.approval import terminal_interrupt
 from mini_claude.transport.presenter import RichPresenter, render_logo
 from mini_claude.entrypoints.plan import PlanState
 from mini_claude.core.run import Run
+from mini_claude.runtime.loop import RunAborted
 from mini_claude.session.manager import SessionManager
 from mini_claude.session.store import list_sessions, load_session, save_session
 
@@ -636,6 +637,10 @@ async def run_repl(
             if session is not None and prev_history is not None:
                 session.replace(prev_history)
             continue
+        except RunAborted as e:
+            # 保护性中止（轮数/ token 预算、运行级超时）：不是错误，回提示符。
+            # 历史已由 loop._repair_history 补齐配对 → 下面照常落盘，下一轮可接着聊。
+            _console.print(f"[dim]⏹ 本次运行已中止：{e}（历史已保留，可直接接着说下一步）[/dim]")
         finally:
             if watcher is not None:
                 watcher.stop()

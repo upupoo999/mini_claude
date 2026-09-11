@@ -1,5 +1,6 @@
 """UI 批：工具卡片化 / 耗时 / /help /status /verbose / 折叠。"""
 import unittest
+from unittest import mock
 
 from mini_claude.bootstrap.agent_factory import create_agent
 from mini_claude.config.agent import AgentConfig, ModelConfig
@@ -167,6 +168,83 @@ class TestReplUICommands(unittest.IsolatedAsyncioTestCase):
             path = None
 
         _cmd_status(loop, None, _Plan())   # 不抛异常
+
+
+class TestRunAbortRendering(unittest.TestCase):
+    """收尾行要带中止原因（不然用户只能靠 "Error:" 那行才知道为什么停）。"""
+
+    def test_aborted_line_shows_reason(self):
+        from mini_claude.core.events import RunCompleted
+
+        presenter = RichPresenter(streaming=False)
+        event = RunCompleted(
+            run_id="r1", status=RunStatus.ABORTED, error="turn limit reached (2/2)"
+        )
+        with mock.patch.object(presenter._console, "print") as printed:
+            presenter(event)
+        out = " ".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertIn("aborted", out)
+        self.assertIn("turn limit reached (2/2)", out)
+
+    def test_completed_line_has_no_reason(self):
+        from mini_claude.core.events import RunCompleted
+
+        presenter = RichPresenter(streaming=False)
+        with mock.patch.object(presenter._console, "print") as printed:
+            presenter(RunCompleted(run_id="r1", status=RunStatus.COMPLETED))
+        out = " ".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertIn("completed", out)
+        self.assertNotIn("—", out)
+
+
+class TestReplSurvivesRunAbort(unittest.IsolatedAsyncioTestCase):
+    """回归：保护性中止（预算/超时）不能把整个 REPL 带崩 —— 必须回到提示符，下一轮还能跑。
+
+    背景：`loop.run()` 对中止抛 RunAborted；这条异常一路逃到 run_cli 的兜底
+    `except Exception` → 整个 REPL 直接退出（实测 `--max-turns 2` 触发）。
+    """
+
+    async def test_abort_returns_to_prompt_and_next_turn_runs(self):
+        from mini_claude.entrypoints import repl
+        from mini_claude.runtime.loop import RunAborted
+        from mini_claude.session.manager import SessionManager
+
+        tasks = []
+
+        class FakeLoop:
+            model_name = "mock"
+            permission_mode = "default"
+            _policy = None
+            stats_ledger = None
+
+            def __init__(self):
+                self.session = SessionManager("")
+
+            async def run(self, run, task, prompt, session=None, run_config=None):
+                tasks.append(task)
+                raise RunAborted("turn limit reached (2/2)")
+
+        answers = iter(["做点事", "再试一次"])
+
+        def fake_input(_prompt=""):
+            try:
+                return next(answers)
+            except StopIteration:
+                raise EOFError
+
+        printed: list[str] = []
+        with mock.patch.object(repl, "_HAS_PT", False), \
+             mock.patch.object(repl, "render_logo"), \
+             mock.patch.object(repl, "save_session") as saved, \
+             mock.patch.object(repl, "load_session", return_value=None), \
+             mock.patch.object(repl._console, "print",
+                               side_effect=lambda *a, **k: printed.append(str(a[0]) if a else "")), \
+             mock.patch("builtins.input", side_effect=fake_input):
+            await repl.run_repl(FakeLoop(), "sys")
+
+        self.assertEqual(tasks, ["做点事", "再试一次"])   # 中止后还能再跑一轮
+        self.assertTrue(saved.called)                    # 中止的历史照常落盘
+        self.assertTrue(any("已中止" in line for line in printed), printed)
 
 
 if __name__ == "__main__":

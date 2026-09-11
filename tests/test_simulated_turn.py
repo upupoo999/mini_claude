@@ -87,7 +87,8 @@ class TestAgentLoop(unittest.IsolatedAsyncioTestCase):
             [("run_shell", {"command": "python3 -c 'import solver; print(solver.solve())'"})],
             "Task done. solve() returns 42.",
         ])
-        loop = self.make_loop(model, events=events)
+        # 显式给预算：别依赖 RunConfig() 的默认 max_turns（默认值可调）
+        loop = self.make_loop(model, events=events, run_config=RunConfig(max_turns=20))
         run = self.make_run()
 
         final = await loop.run(run, "implement solve()", "You are a coding agent.")
@@ -155,8 +156,11 @@ class TestAgentLoop(unittest.IsolatedAsyncioTestCase):
             [("run_shell", {"command": "sudo rm -rf /"})],
             "done",
         ])
+        # 要 3 次拒绝才触发 MAX_DENIALS，预算必须显式给够
+        # （不依赖 RunConfig() 的默认 max_turns —— 默认值是可调的）
         loop = self.make_loop(model, mode="bypassPermissions",
-                              rules=[PermissionRule("run_shell", "deny", "sudo *")])
+                              rules=[PermissionRule("run_shell", "deny", "sudo *")],
+                              run_config=RunConfig(max_turns=20))
         run = self.make_run()
         with self.assertRaises(RunAborted) as cm:
             await loop.run(run, "sudo", "sys")

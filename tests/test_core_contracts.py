@@ -221,6 +221,35 @@ class TestCliConfigWiring(unittest.TestCase):
         self.assertIn("配置缺失啦", str(printed.call_args))
 
 
+class TestCliRunAborted(unittest.TestCase):
+    """一次性模式下保护性中止（预算/超时）不是崩溃：不要甩 "Error:"，退出码 1。"""
+
+    def test_run_aborted_exits_quietly(self):
+        from mini_claude.config.agent import AgentConfig, ModelConfig
+        from mini_claude.entrypoints import cli
+        from mini_claude.runtime.loop import RunAborted
+
+        class FakeLoop:
+            mcp_manager = None
+
+            async def run(self, *a, **k):
+                raise RunAborted("turn limit reached (2/2)")
+
+        config = AgentConfig(model=ModelConfig(name="mock", api_key="k"),
+                             system_prompt="s", tools=[])
+        with mock.patch.object(cli, "migrate_legacy_root", return_value=[]), \
+             mock.patch.object(cli, "build_config", return_value=(config, None)), \
+             mock.patch.object(cli, "create_agent", return_value=FakeLoop()), \
+             mock.patch.object(sys, "argv", ["mini-claude", "hi"]), \
+             mock.patch.object(cli.Console, "print") as printed:
+            with self.assertRaises(SystemExit) as ctx:
+                cli.run_cli()
+
+        self.assertEqual(ctx.exception.code, 1)
+        text = " ".join(str(c.args[0]) for c in printed.call_args_list if c.args)
+        self.assertNotIn("Error:", text)
+
+
 class TestCliTraceArg(unittest.TestCase):
     """`--trace` 必须能单独使用（不带 id = 列出最近轨迹），别被 argparse 拦下。"""
 
