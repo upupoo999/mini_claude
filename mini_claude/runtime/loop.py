@@ -73,12 +73,34 @@ class AgentLoop:
         self._approval = approval
         self._session_factory = session_factory
         self._tool_names = tool_names
+        # 启用清单在执行层的判定索引（W3-T1）。
+        # 展示（发给模型哪些工具）与执行（真的能跑哪个工具）必须同源，
+        # 否则清单只是"看起来受限"：模型幻觉调用清单外工具时命令仍会执行。
+        self._enabled = frozenset(tool_names)
         self._run_config = run_config
         self._hooks = hooks or HookDispatcher()
         self._assembler = assembler
         self._event_sink = event_sink
         self._delta_sink = delta_sink
         self.session: SessionView | None = None  # 最近一次运行的会话（测试/观察用）
+
+    def add_tool(self, tool: Tool) -> None:
+        """运行期注册并启用一个工具（MCP 动态接入的唯一入口）。
+
+        - 注册能力由具体 catalog 提供（`ToolCatalog` 协议本身是只读的）；
+          不支持则 TypeError（fail-fast，不静默丢弃）。
+        - 注册后同步加入启用清单：否则新工具会被启用判定挡在门外。
+        """
+        register = getattr(self._registry, "register", None)
+        if register is None:
+            raise TypeError(
+                f"tool catalog {type(self._registry).__name__} "
+                "does not support runtime registration"
+            )
+        register(tool)
+        if tool.name not in self._tool_names:
+            self._tool_names.append(tool.name)
+        self._enabled = frozenset(self._tool_names)
 
     # ── 事件 ────────────────────────────────────────────────
 
@@ -233,6 +255,15 @@ class AgentLoop:
 
         决策阶段保持串行：hook 改写管道、权限审批、approval 交互都是确定性的。
         """
+        # 启用清单判定：必须早于 hook 与权限（未启用的工具不该进审批流程）。
+        # 这是「清单之外不可执行」的唯一判定点 —— 展示过滤不构成约束。
+        if tc.name not in self._enabled:
+            available = ", ".join(self._tool_names) or "(none)"
+            return _ToolCallPlan(
+                tc, None, dict(tc.arguments), action="error",
+                reason=f"Tool not enabled: {tc.name} (available: {available})",
+            )
+
         tool = self._registry.get(tc.name)
         ctx = ToolContext(cwd=str(run.cwd))
         # ToolCallStarted 不发在这里：权限审批前发会导致 spinner 与审批弹窗抢行。

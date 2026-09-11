@@ -160,8 +160,7 @@ async def attach_mcp_tools(loop: AgentLoop) -> list:
         logger.warning("MCP connect failed, continuing without MCP tools: %s", e)
         return []
     for adapter in adapters:
-        loop._registry.register(adapter)
-        loop._tool_names.append(adapter.name)
+        loop.add_tool(adapter)
     logger.info(
         "MCP: registered %d tool(s): %s",
         len(adapters), [a.name for a in adapters],
