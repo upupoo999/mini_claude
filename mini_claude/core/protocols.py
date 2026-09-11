@@ -209,6 +209,22 @@ class ContextSource(Protocol):
     async def collect(self, task: str, history: list[Message]) -> list[ContextItem]: ...
 
 
+#: 长期记忆写入契约：(content, topic, cwd) -> 写入结果摘要。
+#: 由 bootstrap 注入 `context.memory.append_memory`；tools 侧只依赖这个签名，
+#: 不 import context —— 否则 tools ↔ context 形成 peer 依赖，两边都无法单独测试（W3-T2）。
+MemoryWriter = Callable[[str, str | None, str], str]
+
+
+class SkillCatalog(Protocol):
+    """技能目录契约：给出「注入上下文用的技能列表文本」。
+
+    实现：`tools.builtin.skill.SkillLibrary`（结构化满足，不继承）。
+    消费者：`context/skill_source.SkillSource` —— context 侧只依赖本协议，
+    具体实现由 bootstrap 注入，避免 context → tools 的反向依赖（W3-T2）。
+    """
+    def as_context_item_text(self) -> str | None: ...
+
+
 # ── loop 的协作对象（runtime/loop.py 只按这几个协议调用） ────────────────
 # 粒度和上面的「角色能力」协议（ModelProvider / Tool / Hook ...）不同：
 # 这里描述的是「主循环要求某个协作对象长什么样」，只包含 loop 真正调用的成员。
@@ -280,5 +296,4 @@ class HookToolDecision:
     action: Literal["allow", "deny"]
     reason: str | None = None
     updated_args: dict[str, Any] | None = None
-
 

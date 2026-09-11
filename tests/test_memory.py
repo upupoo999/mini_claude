@@ -74,7 +74,7 @@ class TestAppendMemory(unittest.TestCase):
 class TestWriteMemoryTool(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp()
-        self.tool = make_write_memory_tool()
+        self.tool = make_write_memory_tool(append_memory)
         self.ctx = ToolContext(cwd=self.tmp)
 
     async def test_writes_memory(self):
@@ -93,7 +93,7 @@ class TestWriteMemoryCapability(unittest.TestCase):
     def test_write_memory_read_only(self):
         """write_memory 是 agent 自工作记忆 → 只读放行，default 模式不弹权限。"""
         from mini_claude.tools.builtin.memory import make_write_memory_tool
-        tool = make_write_memory_tool()
+        tool = make_write_memory_tool(append_memory)
         self.assertTrue(tool.capabilities.read_only)
         self.assertTrue(tool.capabilities.plan_safe)
 

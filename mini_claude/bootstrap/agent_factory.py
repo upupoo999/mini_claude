@@ -13,7 +13,7 @@ from mini_claude.config.run import RunConfig
 from mini_claude.context.assembler import ContextAssembler
 from mini_claude.context.skill_source import SkillSource
 from mini_claude.context.claude_md import ClaudeMdSource
-from mini_claude.context.memory import MemorySource
+from mini_claude.context.memory import MemorySource, append_memory
 from mini_claude.context.summarizer import LLMSummarizer
 from mini_claude.core.protocols import ApprovalHandler, Delta, ModelProvider
 from mini_claude.models.openai import OpenAIModelProvider
@@ -79,7 +79,7 @@ def create_agent(
 
     # 工具
     registry = ToolRegistry()
-    register_builtin_tools(registry, bash_env)
+    register_builtin_tools(registry, bash_env, memory_writer=append_memory)
     skill_library = SkillLibrary(skills_dirs)
     registry.register(make_read_skill_tool(skill_library))  # Skill：内容按需
 
