@@ -13,6 +13,11 @@ from mini_claude.core.run import Run, RunStatus
 MAX_DENIALS = 3  # 同一调用被拒超过此次数 → 判定死循环
 
 
+def _denial_key(tool_name: str, args: dict[str, Any]) -> str:
+    """同一调用的键：工具名 + 排序后的参数（参数不同视为不同调用）。"""
+    return f"{tool_name}:{json.dumps(args, sort_keys=True, default=str)}"
+
+
 class RunState:
     def __init__(self, run: Run):
         self.run = run
@@ -45,12 +50,12 @@ class RunState:
         self.total_input_tokens += prompt
         self.total_output_tokens += completion
 
-    def record_denial(self, name: str, args: dict[str, Any]) -> int:
-        """记录一次拒绝，返回累计次数。"""
-        key = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
+    def record_denial(self, tool_name: str, args: dict[str, Any]) -> int:
+        """记录一次拒绝，返回该调用累计被拒次数（与 DenialTracker 协议一致）。"""
+        key = _denial_key(tool_name, args)
         self.denials[key] = self.denials.get(key, 0) + 1
         return self.denials[key]
 
-    def denial_reached_limit(self, name: str, args: dict[str, Any]) -> bool:
-        key = f"{name}:{json.dumps(args, sort_keys=True, default=str)}"
-        return self.denials.get(key, 0) >= MAX_DENIALS
+    def denial_reached_limit(self, tool_name: str, args: dict[str, Any]) -> bool:
+        """该调用累计被拒是否已达上限。"""
+        return self.denials.get(_denial_key(tool_name, args), 0) >= MAX_DENIALS

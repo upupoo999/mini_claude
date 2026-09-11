@@ -42,14 +42,26 @@ class TestBootstrap(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(run.status.value, "completed")
 
     def test_create_agent_defaults(self):
+        # 只构造 provider，不发请求；key 显式给，不吃环境变量
+        config = AgentConfig(
+            model=ModelConfig(name="gpt-4o", api_key="test-key"),
+            system_prompt="s", tools=["run_shell"],
+        )
+        loop = create_agent(config=config, run_config=RunConfig(), approval=AutoApproveHandler(), presenter=NullPresenter())
+        self.assertIsNotNone(loop)
+        names = {t.name for t in loop._registry.list_enabled(config.tools)}
+        self.assertEqual(names, {"run_shell"})
+
+    def test_provider_requires_api_key(self):
+        """缺少 api_key 时明确报错，而不是让 SDK 回落读环境变量。"""
         import os
-        os.environ["OPENAI_API_KEY"] = "test-key"  # 仅构造用，不会真实调用
+
+        from mini_claude.models.openai import OpenAIModelProvider
+        os.environ["OPENAI_API_KEY"] = "env-key-should-be-ignored"
         try:
-            config = AgentConfig(model=ModelConfig(name="gpt-4o"), system_prompt="s", tools=["run_shell"])
-            loop = create_agent(config=config, run_config=RunConfig(), approval=AutoApproveHandler(), presenter=NullPresenter())
-            self.assertIsNotNone(loop)
-            names = {t.name for t in loop._registry.list_enabled(config.tools)}
-            self.assertEqual(names, {"run_shell"})
+            with self.assertRaises(ValueError) as ctx:
+                OpenAIModelProvider(ModelConfig(name="gpt-4o"))
+            self.assertIn("api_key", str(ctx.exception))
         finally:
             os.environ.pop("OPENAI_API_KEY", None)
 

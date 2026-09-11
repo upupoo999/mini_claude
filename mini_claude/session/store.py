@@ -4,13 +4,13 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
 from pathlib import Path
 from typing import Any
 
+from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths, ensure_dir
 from mini_claude.core.messages import (
     AssistantMessage,
     Message,
@@ -21,13 +21,9 @@ from mini_claude.core.messages import (
 )
 
 
-def _project_dir(cwd: str) -> Path:
-    """会话存储根目录。默认 ~/.mini-claude，可用 MINI_CLAUDE_HOME 覆盖（测试/便携）。"""
-    base = os.environ.get("MINI_CLAUDE_HOME") or str(Path.home())
-    h = hashlib.sha256(str(cwd).encode()).hexdigest()[:16]
-    d = Path(base) / ".mini-claude" / "projects" / h / "sessions"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
+def _project_dir(cwd: str, paths: StoragePaths | None = None) -> Path:
+    """会话存储目录。路径由 StoragePaths 统一推导（测试用 StoragePaths(root=tmp) 注入）。"""
+    return ensure_dir((paths or DEFAULT_PATHS).sessions_dir(cwd))
 
 
 # ─── 消息 <-> dict（持久化专用，与 models/openai.py 的 wire 序列化不同）────
@@ -76,12 +72,13 @@ def save_session(
     *,
     cwd: str,
     metadata: dict[str, Any] | None = None,
+    paths: StoragePaths | None = None,
 ) -> Path:
     """保存会话。自动补元数据（created_at 保留、updated_at 刷新、首条用户消息、消息数）。
 
     metadata 给 /resume 列表用——展示时不加载全部消息，只读元数据。
     """
-    d = _project_dir(cwd)
+    d = _project_dir(cwd, paths)
     path = d / f"{session_id}.json"
     tmp = d / f".{session_id}.tmp"
 
@@ -111,12 +108,12 @@ def save_session(
     return path
 
 
-def list_sessions(cwd: str) -> list[dict[str, Any]]:
+def list_sessions(cwd: str, paths: StoragePaths | None = None) -> list[dict[str, Any]]:
     """列出项目下所有会话，按上次打开时间倒排（/resume 用）。
 
     只读元数据，不加载消息。
     """
-    d = _project_dir(cwd)
+    d = _project_dir(cwd, paths)
     out: list[dict[str, Any]] = []
     for path in d.glob("*.json"):
         try:
@@ -136,8 +133,10 @@ def list_sessions(cwd: str) -> list[dict[str, Any]]:
     return out
 
 
-def load_session(session_id: str, cwd: str) -> list[Message] | None:
-    path = _project_dir(cwd) / f"{session_id}.json"
+def load_session(
+    session_id: str, cwd: str, paths: StoragePaths | None = None
+) -> list[Message] | None:
+    path = _project_dir(cwd, paths) / f"{session_id}.json"
     if not path.exists():
         return None
     try:

@@ -1,9 +1,6 @@
 """LLM 摘要器测试：真实实现 + assembler 集成（压缩时摘要注入）。"""
-import os
 import tempfile
 import unittest
-
-os.environ.setdefault("MINI_CLAUDE_HOME", tempfile.mkdtemp(prefix="mini-claude-sum-"))
 
 from mini_claude.config.run import RunConfig
 from mini_claude.context.archiver import CompactArchiver

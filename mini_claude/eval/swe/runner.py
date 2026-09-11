@@ -14,6 +14,7 @@ from pathlib import Path
 from mini_claude.bootstrap.agent_factory import create_agent
 from mini_claude.bootstrap.system_prompt import DEFAULT_SYSTEM_PROMPT
 from mini_claude.config.agent import AgentConfig, ModelConfig
+from mini_claude.config.loader import load_model_config
 from mini_claude.config.run import RunConfig
 from mini_claude.core.run import Run
 from mini_claude.observability.stats import StatsHook, StatsLedger
@@ -106,8 +107,12 @@ async def run_swe_instance(
     repo_dir = checkout_repo(instance["repo"], instance["base_commit"], cache_dir)
     print(f"[swe] {instance_id}: 仓库就绪，agent 开始修复...", file=sys.stderr, flush=True)
 
+    model_config = (
+        load_model_config() if model is None
+        else ModelConfig(name=getattr(model, "name", "mock"))
+    )
     config = AgentConfig(
-        model=ModelConfig(),          # 读 $MINI_CLAUDE_MODEL
+        model=model_config,
         system_prompt=DEFAULT_SYSTEM_PROMPT,
         tools=["read_file", "write_file", "edit_file", "run_shell", "grep_search",
                "list_files", "read_skill", "delegate_task"],

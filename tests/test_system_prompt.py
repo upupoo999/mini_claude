@@ -44,6 +44,11 @@ class TestClaudeMdSource(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         self.user_md = str(Path(self.tmp) / "user.md")   # 不存在 → 隔离用户级
 
+    def test_default_user_md_is_mini_claude_home(self):
+        """用户级指令默认读 ~/.mini_claude/CLAUDE.md（不是 ~/.claude/）。"""
+        src = ClaudeMdSource(cwd=self.tmp)
+        self.assertEqual(src._user_md, Path.home() / ".mini_claude" / "CLAUDE.md")
+
     async def test_injects_claude_md(self):
         (Path(self.tmp) / "CLAUDE.md").write_text("## 编码规范\n- 用 4 空格缩进\n")
         src = ClaudeMdSource(cwd=self.tmp, user_md=self.user_md)

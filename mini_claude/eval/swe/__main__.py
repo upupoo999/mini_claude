@@ -4,7 +4,7 @@
 
 用法：
     python -m mini_claude.eval.swe --num 10 --out bench-results/swe
-环境：OPENAI_API_KEY / OPENAI_BASE_URL / MINI_CLAUDE_MODEL
+模型：读 ~/.mini_claude/config.json（见 `mini-claude config`）
 依赖：pip install datasets swebench
 """
 from __future__ import annotations
@@ -12,10 +12,10 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 
+from mini_claude.config.loader import model_name_or_default
 from mini_claude.eval.swe.data import load_instances
 from mini_claude.eval.swe.runner import run_swe_instance
 
@@ -83,7 +83,7 @@ def main() -> None:
 
     (out / "results.json").write_text(json.dumps(results, ensure_ascii=False, indent=2))
     preds = Path(out / "predictions.json")
-    label = os.environ.get("MINI_CLAUDE_MODEL", "mini-claude")
+    label = model_name_or_default()
     preds.write_text(json.dumps(
         [{"instance_id": r["instance_id"], "model_patch": r.get("model_patch", ""),
           "model_name_or_path": label} for r in results],

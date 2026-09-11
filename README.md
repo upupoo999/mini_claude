@@ -54,22 +54,31 @@ models / tools / context / session / observability
 cd mini-claude
 pip install -e .
 
-# 配置 API（OpenAI 兼容，如 DeepSeek）
-export OPENAI_API_KEY=sk-xxx
-export OPENAI_BASE_URL=https://api.deepseek.com/v1   # 可选
-export MINI_CLAUDE_MODEL=deepseek-v4-flash           # 可选
+# 配置模型（OpenAI 兼容，如 DeepSeek）——写在 ~/.mini_claude/config.json
+mkdir -p ~/.mini_claude && cat > ~/.mini_claude/config.json <<'JSON'
+{
+  "model": {
+    "name": "deepseek-chat",
+    "api_key": "sk-xxx",
+    "base_url": "https://api.deepseek.com/v1",
+    "temperature": 0.2
+  }
+}
+JSON
+# name / api_key 必填；base_url 可选；其余参数（temperature / top_p / ...）原样透传给 API
 
 # 运行
 mini-claude                          # 进入 REPL
 mini-claude "修复 xxx 的 bug"        # 一次性任务
 ```
 
+> 模型配置**只来自配置文件**，不读环境变量；`-m/--model`、`--api-base` 已移除。
+> W6 起提供 `mini-claude config` 交互式入口；在此之前手工创建上面的文件即可。
+
 ## 🖥️ CLI 参数
 
 | 参数 | 说明 |
 |---|---|
-| `-m / --model` | 模型名（默认 `$MINI_CLAUDE_MODEL` 或 gpt-4o） |
-| `--api-base` | OpenAI 兼容 API 地址 |
 | `-y / --yolo` | 绕过权限确认（deny 规则仍生效） |
 | `--plan` | Plan 模式：只读探索 + 写计划文件 |
 | `--accept-edits` | 自动接受文件编辑 |
@@ -122,12 +131,12 @@ mini-claude --trace <run_id>         # 渲染某次轨迹
 
 ## 📁 文档
 
-入口见 `docs/README.md`。现状文档：`architecture.md`（全局架构）· `modules.md`（模块拆解）· `tech-debt.md`（已知问题）· `sandbox.md` · `mcp.md` · `eval.md` · `manual-test.md`；面试素材见 `interview-review.md` / `problems-and-solutions.md`；历史文档归档在 `docs/legacy/`。
+入口见 `docs/README.md`（按问题找文档）。现状：`architecture.md`（全局架构）· `modules.md`（模块拆解）· `tech-debt.md`（已知问题）；专项在 `docs/topics/`（`sandbox` / `mcp` / `eval` / `manual-test`）；面试素材在 `docs/interview/`；规划在 `docs/planning/`；历史归档在 `docs/legacy/`。
 
 > `docs/`、`specs/`、`CONTRIBUTING.md` 为本地开发文档，未纳入版本库（见 `.gitignore`）。
 
 ## ✅ 测试
 
 ```bash
-python -m unittest discover -s tests   # 201 个测试（unittest discover 实测）
+python -m unittest discover -s tests   # 247 个测试（unittest discover 实测）
 ```

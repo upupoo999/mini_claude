@@ -11,10 +11,10 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 
+from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths
 from mini_claude.core.messages import Message
 from mini_claude.core.protocols import ModelResponse
 from mini_claude.runtime.hooks import BaseHook
@@ -23,10 +23,15 @@ from mini_claude.runtime.hooks import BaseHook
 class StatsLedger:
     """一个启动的记账文件（append-only JSONL）。"""
 
-    def __init__(self, path: str | Path | None = None, launch_id: str | None = None):
-        base = os.environ.get("MINI_CLAUDE_HOME") or str(Path.home())
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        launch_id: str | None = None,
+        paths: StoragePaths | None = None,
+    ):
         self._launch_id = launch_id or f"s-{int(time.time())}"
-        self._path = Path(path or (Path(base) / ".mini-claude" / "stats" / f"{self._launch_id}.jsonl"))
+        base = (paths or DEFAULT_PATHS).stats_dir()
+        self._path = Path(path or (base / f"{self._launch_id}.jsonl"))
 
     @property
     def path(self) -> Path:

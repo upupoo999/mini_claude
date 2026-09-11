@@ -324,7 +324,7 @@ def _cmd_mcp(loop, line: str) -> bool:
     tools = [t for t in registry._tools.values() if t.name.startswith("mcp__")]
     if not tools:
         _console.print("[dim]no MCP servers connected[/dim]")
-        _console.print("[dim]  add servers in .mini-claude/mcp.json and restart[/dim]")
+        _console.print("[dim]  add servers in .mini_claude/mcp.json and restart[/dim]")
         return True
     by_server: dict[str, list] = {}
     for t in tools:
@@ -429,7 +429,7 @@ def _cmd_skill(loop, line: str) -> bool:
     skills = library.list()
     if not skills:
         _console.print("[dim]no skills found[/dim]")
-        _console.print("[dim]  put skills in .mini-claude/skills/<name>/SKILL.md or ~/.mini-claude/skills/[/dim]")
+        _console.print("[dim]  put skills in .mini_claude/skills/<name>/SKILL.md or ~/.mini_claude/skills/[/dim]")
         return True
     parts = line.split()
     if len(parts) == 1:

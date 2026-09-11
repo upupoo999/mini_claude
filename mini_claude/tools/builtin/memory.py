@@ -25,7 +25,7 @@ def make_write_memory_tool() -> BuiltinTool:
     return BuiltinTool(
         name="write_memory",
         description=(
-            "Save a fact to long-term memory (.mini-claude/memory.md). "
+            "Save a fact to long-term memory (.mini_claude/memory.md). "
             "Use when the user asks you to remember something or a key decision "
             "should persist across sessions. Pass topic (e.g. tech_stack) to "
             "overwrite the previous value of that topic."

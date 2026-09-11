@@ -2,7 +2,7 @@
 
 数据格式（与 Claude Code 对齐）：
   { "permissions": { "allow": ["Bash", "Read(~/.env)"], "ask": [...], "deny": ["Bash(sudo *)"] } }
-来源：~/.mini-claude/settings.json（用户）+ ./.mini-claude/settings.json（项目）
+来源：~/.mini_claude/settings.json（用户）+ ./.mini_claude/settings.json（项目）
 """
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import re
 from pathlib import Path
 from typing import Literal
 
+from mini_claude.config.paths import StoragePaths
 from mini_claude.tools.permissions import PermissionRule
 
 Behavior = Literal["allow", "ask", "deny"]
@@ -48,7 +49,8 @@ def _load_rules_from_file(path: Path) -> list[PermissionRule]:
 
 def load_permission_rules() -> list[PermissionRule]:
     """用户 + 项目 settings 合并（deny 规则在前，保证优先级）。"""
+    paths = StoragePaths()
     rules: list[PermissionRule] = []
-    rules.extend(_load_rules_from_file(Path.home() / ".mini-claude" / "settings.json"))
-    rules.extend(_load_rules_from_file(Path.cwd() / ".mini-claude" / "settings.json"))
+    rules.extend(_load_rules_from_file(paths.settings_file()))
+    rules.extend(_load_rules_from_file(paths.project_settings_file(Path.cwd())))
     return rules

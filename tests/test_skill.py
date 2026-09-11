@@ -29,10 +29,10 @@ A `.docx` is a ZIP archive of XML files. Write a `docx` (npm) script.
 def _make_skill_dirs(tmp: str) -> tuple[Path, Path]:
     proj = Path(tmp) / "proj"
     user = Path(tmp) / "user"
-    (proj / ".mini-claude" / "skills" / "docx").mkdir(parents=True)
-    (proj / ".mini-claude" / "skills" / "docx" / "SKILL.md").write_text(DOCX_SKILL)
-    (user / ".mini-claude" / "skills" / "code-review").mkdir(parents=True)
-    (user / ".mini-claude" / "skills" / "code-review" / "SKILL.md").write_text(
+    (proj / ".mini_claude" / "skills" / "docx").mkdir(parents=True)
+    (proj / ".mini_claude" / "skills" / "docx" / "SKILL.md").write_text(DOCX_SKILL)
+    (user / ".mini_claude" / "skills" / "code-review").mkdir(parents=True)
+    (user / ".mini_claude" / "skills" / "code-review" / "SKILL.md").write_text(
         "---\nname: code-review\ndescription: Review Python code for bugs.\n---\n\nReview checklist...\n"
     )
     return proj, user
@@ -43,8 +43,8 @@ class TestSkillLibrary(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             proj, user = _make_skill_dirs(tmp)
             lib = SkillLibrary(dirs=[
-                proj / ".mini-claude" / "skills",
-                user / ".mini-claude" / "skills",
+                proj / ".mini_claude" / "skills",
+                user / ".mini_claude" / "skills",
             ])
             skills = lib.list()
             self.assertEqual({s.name for s in skills}, {"docx", "code-review"})
@@ -58,13 +58,13 @@ class TestSkillLibrary(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             proj, user = _make_skill_dirs(tmp)
             # 用户级也放一个 docx（名字重复 → 项目级优先）
-            (user / ".mini-claude" / "skills" / "docx").mkdir()
-            (user / ".mini-claude" / "skills" / "docx" / "SKILL.md").write_text(
+            (user / ".mini_claude" / "skills" / "docx").mkdir()
+            (user / ".mini_claude" / "skills" / "docx" / "SKILL.md").write_text(
                 "---\nname: docx\ndescription: user-level docx\n---\n"
             )
             lib = SkillLibrary(dirs=[
-                proj / ".mini-claude" / "skills",
-                user / ".mini-claude" / "skills",
+                proj / ".mini_claude" / "skills",
+                user / ".mini_claude" / "skills",
             ])
             docx = [s for s in lib.list() if s.name == "docx"]
             self.assertEqual(len(docx), 1)
@@ -76,8 +76,8 @@ class TestSkillTool(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         proj, user = _make_skill_dirs(self.tmp)
         self.lib = SkillLibrary(dirs=[
-            Path(self.tmp) / "proj" / ".mini-claude" / "skills",
-            Path(self.tmp) / "user" / ".mini-claude" / "skills",
+            Path(self.tmp) / "proj" / ".mini_claude" / "skills",
+            Path(self.tmp) / "user" / ".mini_claude" / "skills",
         ])
         self.tool = make_read_skill_tool(self.lib)
         self.ctx = ToolContext(cwd=proj)
@@ -118,8 +118,8 @@ class TestSkillLoop(unittest.IsolatedAsyncioTestCase):
             config=config, run_config=RunConfig(),
             approval=AutoApproveHandler(), presenter=NullPresenter(), model=model,
             skills_dirs=[
-                proj / ".mini-claude" / "skills",
-                user / ".mini-claude" / "skills",
+                proj / ".mini_claude" / "skills",
+                user / ".mini_claude" / "skills",
             ],
         )
         run = Run(run_id="skill1", task="make docx", cwd=work)
@@ -130,7 +130,7 @@ class TestSkillLoop(unittest.IsolatedAsyncioTestCase):
         """SKILL.md 含 [ ] 方括号时 /skill 显示不崩（rich markup 转义）。"""
         tmp = tempfile.mkdtemp()
         proj = Path(tmp) / "proj"
-        d = proj / ".mini-claude" / "skills" / "weird"
+        d = proj / ".mini_claude" / "skills" / "weird"
         d.mkdir(parents=True)
         (d / "SKILL.md").write_text(
             "---\nname: weird\ndescription: has brackets\n---\n[/* content */] and [ERROR]\n"
@@ -143,7 +143,7 @@ class TestSkillLoop(unittest.IsolatedAsyncioTestCase):
             config=config, run_config=RunConfig(),
             approval=AutoApproveHandler(), presenter=NullPresenter(),
             model=MockModel(["done"]),
-            skills_dirs=[proj / ".mini-claude" / "skills"],
+            skills_dirs=[proj / ".mini_claude" / "skills"],
         )
         self.assertTrue(await handle_repl_command(loop, None, "/skill weird"))
 
@@ -159,8 +159,8 @@ class TestSkillLoop(unittest.IsolatedAsyncioTestCase):
             approval=AutoApproveHandler(), presenter=NullPresenter(),
             model=MockModel(["done"]),
             skills_dirs=[
-                proj / ".mini-claude" / "skills",
-                user / ".mini-claude" / "skills",
+                proj / ".mini_claude" / "skills",
+                user / ".mini_claude" / "skills",
             ],
         )
         self.assertTrue(await handle_repl_command(loop, None, "/skill"))

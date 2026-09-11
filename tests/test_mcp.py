@@ -141,7 +141,7 @@ class TestMCPConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             self.assertIsNone(discover_mcp_config(base))
-            d = base / ".mini-claude"
+            d = base / ".mini_claude"
             d.mkdir()
             (d / "mcp.json").write_text("{}")
             self.assertEqual(discover_mcp_config(base), d / "mcp.json")

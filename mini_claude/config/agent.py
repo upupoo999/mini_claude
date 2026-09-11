@@ -3,33 +3,36 @@
 类比「岗位说明书」：这个 agent 天生是什么（用哪个模型、会哪些工具、什么权限）。
 长期不变，由 bootstrap 解析成运行时实例。
 
-ModelConfig 在构造时自动读取环境变量（程序开箱即用）：
-- MINI_CLAUDE_MODEL   模型名（默认 gpt-4o）
-- OPENAI_BASE_URL     API 地址（可选，兼容第三方服务）
-- OPENAI_API_KEY      API key（可选，AsyncOpenAI 也会自动读）
+ModelConfig 是**纯数据**：不自读环境变量，唯一来源是配置文件
+`~/.mini_claude/config.json`（读取与校验见 `config/loader.py`）。
 """
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass, field
+from typing import Any
 
-DEFAULT_MODEL = "gpt-4o"
+#: `extra` 中禁止出现的键——它们是请求/配置本身的结构，由程序控制。
+#: 用户若填入，加载器直接报错（否则会覆盖适配器拼好的请求参数）。
+RESERVED_EXTRA_KEYS = frozenset(
+    {"name", "base_url", "api_key", "model", "messages", "tools", "stream"}
+)
 
 
 @dataclass
 class ModelConfig:
-    """模型供应商配置（OpenAI 兼容）。字段为 None 时回退到环境变量。"""
-    name: str = field(
-        default_factory=lambda: os.environ.get("MINI_CLAUDE_MODEL", DEFAULT_MODEL)
-    )
-    api_base: str | None = field(
-        default_factory=lambda: os.environ.get("OPENAI_BASE_URL")
-    )
-    api_key: str | None = field(
-        default_factory=lambda: os.environ.get("OPENAI_API_KEY")
-    )
-    temperature: float | None = None    # None → 用 API 默认
-    max_tokens: int | None = None       # None → 用 API 默认
+    """模型供应商配置（OpenAI 兼容）。
+
+    - `name`     模型名（配置文件必填）
+    - `api_key`  密钥（配置文件必填；只传给 SDK，不写日志 / 事件 / 轨迹）
+    - `base_url` 兼容网关地址；None → 用 SDK 默认（OpenAI 官方）
+    - `extra`    其余参数**原样透传**给 API：temperature / max_tokens / top_p /
+                 reasoning_effort 等各家不同的参数都放这里，程序不做解释。
+    """
+
+    name: str
+    api_key: str | None = None
+    base_url: str | None = None
+    extra: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

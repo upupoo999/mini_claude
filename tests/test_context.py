@@ -1,11 +1,11 @@
 """上下文工程测试：估算 / 压缩安全阀 / 组装注入。"""
 import asyncio
-import os
 import tempfile
 import unittest
+from pathlib import Path
 
-os.environ["MINI_CLAUDE_HOME"] = tempfile.mkdtemp(prefix="mini-claude-test-home-")
-
+from mini_claude.config.paths import StoragePaths
+from mini_claude.context.archiver import CompactArchiver
 from mini_claude.context.assembler import ContextAssembler
 from mini_claude.context.compressor import snip_stale_readonly, truncate_oversized_tool_results
 from mini_claude.context.token_estimator import TokenEstimator
@@ -18,6 +18,13 @@ from mini_claude.core.messages import (
     UserMessage,
 )
 from mini_claude.core.protocols import ContextItem, ContextSource
+
+# 归档写入临时目录（不碰真实 ~/.mini_claude）
+TMP_PATHS = StoragePaths(root=Path(tempfile.mkdtemp(prefix="mini-claude-ctx-")))
+
+
+def make_assembler(**kw) -> ContextAssembler:
+    return ContextAssembler(archiver=CompactArchiver(paths=TMP_PATHS), **kw)
 
 
 class TestTokenEstimator(unittest.TestCase):
@@ -73,20 +80,20 @@ class TestAssembler(unittest.IsolatedAsyncioTestCase):
             async def collect(self, task, history):
                 return [ContextItem(kind="skill", text="Follow the repo convention.")]
 
-        asm = ContextAssembler()
+        asm = make_assembler()
         asm.add_source(FakeSource())
         history = [SystemMessage(content="base"), UserMessage(content="task")]
         out = await asm.assemble(history, task="task")
         self.assertIn("Follow the repo convention.", out[0].content)
 
     async def test_no_compression_when_under_threshold(self):
-        asm = ContextAssembler(max_window=200000, threshold=0.85)
+        asm = make_assembler(max_window=200000, threshold=0.85)
         history = [SystemMessage(content="sys"), UserMessage(content="hi")]
         out = await asm.assemble(history)
         self.assertEqual(out, history)  # 未超限不动
 
     async def test_compression_when_over_threshold(self):
-        asm = ContextAssembler(max_window=1000, threshold=0.5)
+        asm = make_assembler(max_window=1000, threshold=0.5)
         big = "y" * 5000
         history = [SystemMessage(content="sys"), UserMessage(content=big)]
         out = await asm.assemble(history)

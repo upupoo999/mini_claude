@@ -1,7 +1,7 @@
 """CheckpointManager —— write/edit 执行前的文件快照（容错底线）。
 
 设计（对齐 session/store 的项目分区约定）：
-    ~/.mini-claude/projects/<sha256(cwd)[:16]>/checkpoints/
+    ~/.mini_claude/projects/<sha256(cwd)[:16]>/checkpoints/
         manifest.json        有界队列（默认 50 条，FIFO 淘汰最旧）
         ckpt-<seq>.bak       每个检查点一个备份文件
 
@@ -14,26 +14,30 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import time
 from pathlib import Path
 
+from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths, ensure_dir, project_key
+
 DEFAULT_MAX_ENTRIES = 50
 
 
 class CheckpointManager:
-    def __init__(self, root: Path | None = None, max_entries: int = DEFAULT_MAX_ENTRIES):
-        base = os.environ.get("MINI_CLAUDE_HOME") or str(Path.home())
-        self._root = Path(root or (Path(base) / ".mini-claude" / "projects"))
+    def __init__(
+        self,
+        root: Path | None = None,
+        max_entries: int = DEFAULT_MAX_ENTRIES,
+        paths: StoragePaths | None = None,
+    ):
+        self._root = Path(root) if root else (paths or DEFAULT_PATHS).projects_dir()
         self._max_entries = max_entries
 
     # ── 内部 ────────────────────────────────────────────────
 
     def _workspace_dir(self, cwd: str | Path) -> Path:
-        h = hashlib.sha256(str(cwd).encode()).hexdigest()[:16]
-        return self._root / h / "checkpoints"
+        return self._root / project_key(cwd) / "checkpoints"
 
     @staticmethod
     def _abs(path: str, cwd: str | Path) -> Path:
@@ -53,8 +57,7 @@ class CheckpointManager:
             return []
 
     def _save(self, cwd, entries: list[dict]) -> None:
-        d = self._workspace_dir(cwd)
-        d.mkdir(parents=True, exist_ok=True)
+        d = ensure_dir(self._workspace_dir(cwd))
         (d / "manifest.json").write_text(
             json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8"
         )

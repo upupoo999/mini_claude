@@ -17,8 +17,8 @@ class TestMemorySource(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await src.collect("t", []), [])
 
     async def test_injects_memory_file(self):
-        (Path(self.tmp) / ".mini-claude").mkdir()
-        (Path(self.tmp) / ".mini-claude" / "memory.md").write_text(
+        (Path(self.tmp) / ".mini_claude").mkdir()
+        (Path(self.tmp) / ".mini_claude" / "memory.md").write_text(
             "# Memory\n\n## 2026-08-31\n- [tech_stack] Java\n"
         )
         src = MemorySource(cwd=self.tmp)
@@ -28,9 +28,9 @@ class TestMemorySource(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Java", items[0].text)
 
     async def test_truncates_oversized_memory(self):
-        (Path(self.tmp) / ".mini-claude").mkdir()
+        (Path(self.tmp) / ".mini_claude").mkdir()
         big = "\n".join(f"- line{i} " + "x" * 50 for i in range(300))  # 300 行
-        (Path(self.tmp) / ".mini-claude" / "memory.md").write_text(big)
+        (Path(self.tmp) / ".mini_claude" / "memory.md").write_text(big)
         src = MemorySource(cwd=self.tmp)
         items = await src.collect("t", [])
         self.assertIn("truncated", items[0].text)
@@ -44,7 +44,7 @@ class TestAppendMemory(unittest.TestCase):
     def test_append_creates_file(self):
         summary = append_memory("用 Java 写", cwd=self.tmp)
         self.assertIn("Java", summary)
-        path = Path(self.tmp) / ".mini-claude" / "memory.md"
+        path = Path(self.tmp) / ".mini_claude" / "memory.md"
         self.assertTrue(path.exists())
         self.assertIn("Java", path.read_text())
 
@@ -52,14 +52,14 @@ class TestAppendMemory(unittest.TestCase):
         """冲突：tech_stack Python → Java，同 topic 覆盖，不并存。"""
         append_memory("Python", topic="tech_stack", cwd=self.tmp)
         append_memory("Java", topic="tech_stack", cwd=self.tmp)
-        text = (Path(self.tmp) / ".mini-claude" / "memory.md").read_text()
+        text = (Path(self.tmp) / ".mini_claude" / "memory.md").read_text()
         self.assertIn("Java", text)
         self.assertNotIn("Python", text)      # 冲突解决：旧值被覆盖
 
     def test_different_topics_coexist(self):
         append_memory("Java", topic="tech_stack", cwd=self.tmp)
         append_memory("AI-Paper-agent", topic="project_name", cwd=self.tmp)
-        text = (Path(self.tmp) / ".mini-claude" / "memory.md").read_text()
+        text = (Path(self.tmp) / ".mini_claude" / "memory.md").read_text()
         self.assertIn("Java", text)
         self.assertIn("AI-Paper-agent", text)
 
@@ -67,7 +67,7 @@ class TestAppendMemory(unittest.TestCase):
         append_memory("记住 X", cwd=self.tmp)
         summary = append_memory("记住 X", cwd=self.tmp)
         self.assertIn("duplicate", summary)
-        text = (Path(self.tmp) / ".mini-claude" / "memory.md").read_text()
+        text = (Path(self.tmp) / ".mini_claude" / "memory.md").read_text()
         self.assertEqual(text.count("记住 X"), 1)
 
 
@@ -80,7 +80,7 @@ class TestWriteMemoryTool(unittest.IsolatedAsyncioTestCase):
     async def test_writes_memory(self):
         r = await self.tool.run({"content": "项目名 AI-Paper-agent", "topic": "project_name"}, self.ctx)
         self.assertTrue(r.ok)
-        text = (Path(self.tmp) / ".mini-claude" / "memory.md").read_text()
+        text = (Path(self.tmp) / ".mini_claude" / "memory.md").read_text()
         self.assertIn("AI-Paper-agent", text)
 
     async def test_requires_content(self):

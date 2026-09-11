@@ -19,6 +19,14 @@ from typing import Any
 from .messages import ToolCall
 from .run import RunStatus
 
+#: 事件流（轨迹）格式版本。事件字段本身就是对外数据格式的一部分：
+#: 新增 / 重命名 / 修改语义的字段时递增此常量。
+#: 用途：读方（`--trace` 查看器、eval 回放、第三方分析脚本）先看版本号，
+#: 再决定能否解析；不认识的版本应明确报错，而不是猜着解析。
+#: 写入位置：轨迹文件头（由 observability 的 recorder 在 W6 落盘）与 index 行。
+#: 语义：1 = 首个带版本号的格式；此前的旧文件视为无版本（v0）。
+EVENT_SCHEMA_VERSION = 1
+
 
 @dataclass(frozen=True, kw_only=True)
 class Event:

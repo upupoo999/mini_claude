@@ -79,8 +79,8 @@ def create_agent(
     delta_sink: Callable[[Delta], None] | None = None,  # L2 流式增量旁路（REPL 传）
     plan_file: str | None = None,  # plan 模式：允许写入的 plan 文件路径
     mcp_servers: list[MCPServerConfig] | None = None,  # 显式指定 MCP 服务器
-    mcp_config_path: str | None = None,  # 指定 mcp.json；None → 自动发现 .mini-claude/mcp.json
-    checkpoint_root: str | None = None,  # 覆盖检查点存储根（测试用）；None → 默认 ~/.mini-claude/projects
+    mcp_config_path: str | None = None,  # 指定 mcp.json；None → 自动发现 .mini_claude/mcp.json
+    checkpoint_root: str | None = None,  # 覆盖检查点存储根（测试用）；None → 默认 ~/.mini_claude/projects
     skills_dirs: list[Path] | None = None,  # 覆盖技能目录（测试用）；None → 项目+用户默认
     bash_env: ExecutionEnv | None = None,  # 执行后端（默认 LocalExecEnv；L2 注入 BwrapExecEnv）
     stats_ledger: StatsLedger | None = None,  # 子 agent 记账（None → 不计）

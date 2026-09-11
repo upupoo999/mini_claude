@@ -4,7 +4,7 @@
     python -m mini_claude.eval --exercises-dir <polyglot-benchmark> \
         --lang python --sample 20 --out /results
 
-环境变量：OPENAI_API_KEY / OPENAI_BASE_URL / MINI_CLAUDE_MODEL
+模型：读 ~/.mini_claude/config.json（见 `mini-claude config`）
 """
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from pathlib import Path
 from mini_claude.eval.runner import run_task
 from mini_claude.eval.scenarios import discover_tasks
 from mini_claude.eval.metrics import summarize
+from mini_claude.config.loader import model_name_or_default
 
 
 def main() -> None:
@@ -31,7 +32,7 @@ def main() -> None:
     tasks = discover_tasks(args.exercises_dir, languages=(args.lang,))
     if args.sample and args.sample < len(tasks):
         tasks = tasks[:args.sample]
-    print(f"[eval] {args.lang}: {len(tasks)} 个任务，开始跑（模型=$MINI_CLAUDE_MODEL）")
+    print(f"[eval] {args.lang}: {len(tasks)} 个任务，开始跑（模型={model_name_or_default()}）")
 
     results = asyncio.run(_run_all(tasks, args.max_turns))
     summary = summarize(results)

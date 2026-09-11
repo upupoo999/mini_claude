@@ -1,4 +1,4 @@
-"""MCP 服务器配置 —— .mini-claude/mcp.json。
+"""MCP 服务器配置 —— .mini_claude/mcp.json。
 
 格式与 Claude Code 的 mcpServers 完全一致（零学习成本）：
 
@@ -20,6 +20,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from mini_claude.config.paths import StoragePaths
 
 DEFAULT_MCP_CONFIG_NAME = "mcp.json"
 
@@ -55,7 +57,7 @@ def load_mcp_config(path: str | Path) -> list[MCPServerConfig]:
 
 
 def discover_mcp_config(cwd: str | Path | None = None) -> Path | None:
-    """在工作区 <cwd>/.mini-claude/mcp.json 找配置文件；不存在返回 None。"""
+    """在工作区 <cwd>/.mini_claude/mcp.json 找配置文件；不存在返回 None。"""
     base = Path(cwd) if cwd else Path.cwd()
-    p = base / ".mini-claude" / DEFAULT_MCP_CONFIG_NAME
+    p = StoragePaths().mcp_file(base)
     return p if p.is_file() else None

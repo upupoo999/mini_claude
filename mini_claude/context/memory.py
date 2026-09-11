@@ -1,7 +1,7 @@
 """context/memory —— 极简长期记忆（A+B 混合：CLAUDE.md 为主力，memory 补充动态偏好）。
 
 设计（不做索引/检索——中文关键词检索不可靠，且 benchmark 用不到）：
-- 单文件 .mini-claude/memory.md，整文件注入（带大小保护）
+- 单文件 .mini_claude/memory.md，整文件注入（带大小保护）
 - 写入：write_memory(content, topic=None)，同 topic 覆盖（解决"Python→Java"冲突）
 - 原子写（tmp+rename）防损坏
 """
@@ -10,15 +10,16 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+from mini_claude.config.paths import StoragePaths
 from mini_claude.core.protocols import ContextItem, ContextSource
 
 MAX_MEMORY_LINES = 200       # 注入上限：行数
 MAX_MEMORY_CHARS = 25_000    # 注入上限：字符数（对齐 Claude Code 25KB）
-TRUNCATE_NOTE = "\n... (memory truncated, consider organizing .mini-claude/memory.md)"
+TRUNCATE_NOTE = "\n... (memory truncated, consider organizing .mini_claude/memory.md)"
 
 
 def memory_file(cwd: str | None = None) -> Path:
-    return Path(cwd or Path.cwd()) / ".mini-claude" / "memory.md"
+    return StoragePaths().memory_file(cwd or Path.cwd())
 
 
 def _truncate(content: str) -> str:

@@ -176,9 +176,19 @@ class ApprovalHandler(Protocol):
 
 
 class DenialTracker(Protocol):
-    """拒绝记录 + 死循环检测（Day 4 loop 接入）。"""
-    def record(self, tool_name: str, args: dict[str, Any]) -> int: ...
-    def should_abort(self, tool_name: str, args: dict[str, Any]) -> bool: ...
+    """重复拒绝计数 + 死循环检测。
+
+    语义：同一个 `(tool_name, args)` 组合被拒绝的累计次数达到上限
+    （`runtime/state.MAX_DENIALS`，当前 3 次）即判定为原地打转，循环应中止。
+
+    - 键是「工具名 + 序列化后的参数」，参数不同视为不同调用。
+    - 本协议只管「计数与判定」；「何时记录」由 loop 在权限层返回拒绝时调用。
+    - 实现：`runtime/state.RunState`（由 loop 持有并注入使用）。
+    """
+    def record_denial(self, tool_name: str, args: dict[str, Any]) -> int:
+        """记录一次拒绝，返回该调用累计被拒次数。"""
+    def denial_reached_limit(self, tool_name: str, args: dict[str, Any]) -> bool:
+        """该调用累计被拒是否已达上限（达到即应中止本轮）。"""
 
 
 @dataclass(frozen=True)
@@ -191,8 +201,10 @@ class ContextItem:
 class ContextSource(Protocol):
     """上下文来源契约（选取策略）。
 
-    未来实现：SkillContextSource / MemoryContextSource。
-    当前只定义协议，不实现（memory/skills 延后）。
+    实现：`context/skill_source.SkillSource`（技能列表）、
+    `context/memory.MemorySource`（长期记忆）、
+    `context/claude_md.ClaudeMdSource`（CLAUDE.md 指令）。
+    由 `context/assembler.ContextAssembler.add_source()` 注册，每轮 `collect()` 一次。
     """
     async def collect(self, task: str, history: list[Message]) -> list[ContextItem]: ...
 
@@ -208,3 +220,6 @@ class HookToolDecision:
     action: Literal["allow", "deny"]
     reason: str | None = None
     updated_args: dict[str, Any] | None = None
+
+
+

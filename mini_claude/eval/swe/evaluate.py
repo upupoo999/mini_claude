@@ -10,6 +10,8 @@ import sys
 import types
 from pathlib import Path
 
+from mini_claude.config.loader import model_name_or_default
+
 
 def _stub_modal() -> None:
     """swebench.harness 会强制 import modal（云端评估用），本地 Docker 评估用不到。
@@ -77,9 +79,8 @@ def run_official_eval(predictions: Path, out: Path,
         raise SystemExit(f"需要 swebench：pip install swebench（{e}）")
 
     # swebench 5.x 要求每条预测带 model_name_or_path（用于日志目录）
-    import os as _os
     preds_list = json.loads(Path(predictions).read_text(encoding="utf-8"))
-    label = _os.environ.get("MINI_CLAUDE_MODEL", "mini-claude")
+    label = model_name_or_default()
     for p in preds_list:
         p.setdefault("model_name_or_path", label)
     enriched = Path(predictions).with_name("predictions_eval.json")

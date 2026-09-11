@@ -6,11 +6,11 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import os
 import time
 from pathlib import Path
 from typing import Any
 
+from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths, ensure_dir
 from mini_claude.core.events import Event
 from mini_claude.core.messages import ToolCall
 from mini_claude.core.run import RunStatus
@@ -41,7 +41,7 @@ def event_to_dict(e: Event) -> dict:
 class JsonlRecorder:
     """事件落盘：runs/<日期>/<run_id>.jsonl + runs/index.jsonl（机器可查）。
 
-    路径约定与 session/archiver/stats 一致：MINI_CLAUDE_HOME or ~。
+    路径约定与 session/archiver/stats 一致：统一由 StoragePaths 提供（默认 ~/.mini_claude）。
     每个 RunStarted 追加一行 index（task/cwd/launch_id/file），
     --trace / eval 通过 index 定位文件，不用扫全部轨迹。
     """
@@ -50,10 +50,10 @@ class JsonlRecorder:
         self,
         runs_dir: str | Path | None = None,
         launch_id: str | None = None,
+        paths: StoragePaths | None = None,
     ):
-        base = os.environ.get("MINI_CLAUDE_HOME") or str(Path.home())
-        self._dir = Path(runs_dir or (Path(base) / ".mini-claude" / "runs"))
-        self._dir.mkdir(parents=True, exist_ok=True)
+        base = (paths or DEFAULT_PATHS).runs_dir()
+        self._dir = ensure_dir(runs_dir or base)
         self._launch_id = launch_id
 
     @property

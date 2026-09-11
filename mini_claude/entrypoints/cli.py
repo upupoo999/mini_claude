@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import os
 import sys
 import time
 import uuid
@@ -21,7 +20,10 @@ from mini_claude.observability.stats import StatsHook, StatsLedger
 from mini_claude.observability.tracing import render_trajectory_from_file
 from mini_claude.session.store import list_sessions
 from mini_claude.runtime.hooks import ProtectDotenvHook
-from mini_claude.config.agent import AgentConfig, ModelConfig
+from mini_claude.config.agent import AgentConfig
+from mini_claude.config.loader import ConfigError, load_model_config
+from mini_claude.config.migrate import migrate_legacy_root
+from mini_claude.config.paths import StoragePaths
 from mini_claude.config.run import RunConfig
 from mini_claude.core.run import Run
 from mini_claude.transport.approval import AutoApproveHandler, CLIApprovalHandler
@@ -31,14 +33,11 @@ from mini_claude.transport.presenter import MultiSink, RichPresenter
 from .repl import run_repl
 
 DEFAULT_TOOLS = ["read_file", "write_file", "edit_file", "run_shell", "grep_search", "list_files", "write_memory", "read_skill", "delegate_task"]
-DEFAULT_MODEL = "gpt-4o"
 
 HELP = """\
 Usage: mini-claude [options] [prompt]
 
 Options:
-  --model, -m NAME      Model name (default: $MINI_CLAUDE_MODEL or gpt-4o)
-  --api-base URL        OpenAI-compatible API base URL (default: $OPENAI_BASE_URL)
   --yolo, -y            Bypass permission prompts (deny rules still apply)
   --plan                Plan mode: read-only, write a plan file
   --accept-edits        Auto-approve file edits
@@ -53,14 +52,14 @@ Options:
 Examples:
   mini-claude "fix the bug"
   mini-claude --yolo "run tests and fix failures"
+
+Model settings come from ~/.mini_claude/config.json (see `mini-claude config`).
 """
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="mini-claude", add_help=False)
     parser.add_argument("prompt", nargs="*", help="One-shot prompt (omit to start REPL)")
-    parser.add_argument("--model", "-m", default=None)
-    parser.add_argument("--api-base", default=None)
     parser.add_argument("--yolo", "-y", action="store_true")
     parser.add_argument("--plan", action="store_true", help="Plan mode: read-only")
     parser.add_argument("--accept-edits", action="store_true")
@@ -95,8 +94,11 @@ def build_approval(mode: str):
     return AutoApproveHandler()
 
 
-def build_config(args: argparse.Namespace) -> tuple[AgentConfig, str | None]:
-    model_name = args.model or os.environ.get("MINI_CLAUDE_MODEL", DEFAULT_MODEL)
+def build_config(
+    args: argparse.Namespace, paths: StoragePaths | None = None
+) -> tuple[AgentConfig, str | None]:
+    """从配置文件组装 AgentConfig。配置缺失/非法 → ConfigError（不静默降级）。"""
+    model_config = load_model_config(paths=paths)
     plan_path = None
     system_prompt = DEFAULT_SYSTEM_PROMPT
     if args.plan:
@@ -104,7 +106,7 @@ def build_config(args: argparse.Namespace) -> tuple[AgentConfig, str | None]:
         system_prompt = DEFAULT_SYSTEM_PROMPT + plan_mode_section(plan_path)
     return (
         AgentConfig(
-            model=ModelConfig(name=model_name, api_base=args.api_base),
+            model=model_config,
             system_prompt=system_prompt,
             tools=list(DEFAULT_TOOLS),
             permission_mode=resolve_permission_mode(args),
@@ -131,6 +133,17 @@ def run_cli() -> None:
         print(HELP)
         return
 
+    # 旧全局目录 ~/.mini-claude → ~/.mini_claude：逐项补缺复制（幂等，不删原目录）
+    try:
+        migrated = migrate_legacy_root()
+    except OSError as e:   # 迁移是尽力而为，失败不该挡住启动
+        Console().print(f"[yellow]旧目录迁移跳过：{e}[/yellow]")
+        migrated = []
+    if migrated:
+        Console().print(
+            f"[dim]已从 ~/.mini-claude 迁移：{', '.join(migrated)}（原目录保留）[/dim]"
+        )
+
     # --trace：只读渲染已记录轨迹，不跑 agent、不连 MCP
     if args.trace is not None:
         rec = JsonlRecorder()
@@ -154,10 +167,15 @@ def run_cli() -> None:
         Console().print(render_trajectory_from_file(path))
         return
 
-    config, plan_path = build_config(args)
+    try:
+        config, plan_path = build_config(args)
+    except ConfigError as e:
+        # 配置问题是最常见的启动失败：给一句人话，不要甩堆栈
+        Console().print(f"[red]{e}[/red]")
+        sys.exit(1)
     run_config = RunConfig(max_turns=args.max_turns)
     presenter = RichPresenter(streaming=True)
-    # MCP：自动发现 .mini-claude/mcp.json（可选能力，缺失不影响启动）
+    # MCP：自动发现 .mini_claude/mcp.json（可选能力，缺失不影响启动）
     mcp_servers = []
     try:
         mcp_cfg = discover_mcp_config(Path.cwd())

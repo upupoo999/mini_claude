@@ -1,8 +1,8 @@
 """Skill —— 可复用技能包（对齐 Claude Code skills）。
 
 目录约定：
-    <workspace>/.mini-claude/skills/<name>/SKILL.md   项目级
-    ~/.mini-claude/skills/<name>/SKILL.md             用户级
+    <workspace>/.mini_claude/skills/<name>/SKILL.md   项目级
+    ~/.mini_claude/skills/<name>/SKILL.md             用户级
 SKILL.md = frontmatter（name + description）+ 正文（怎么做这件事）。
 
 两级加载：
@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from mini_claude.config.paths import StoragePaths
 from mini_claude.core.protocols import ToolContext, ToolResult
 from mini_claude.tools.base import BuiltinTool
 from mini_claude.tools.permissions import ToolCapabilities
@@ -55,11 +56,7 @@ class SkillLibrary:
 
     def __init__(self, dirs: list[Path] | None = None):
         # 项目级在前（优先级高），用户级在后
-        cwd = Path.cwd()
-        self._dirs = list(dirs or [
-            cwd / ".mini-claude" / "skills",
-            Path.home() / ".mini-claude" / "skills",
-        ])
+        self._dirs = list(dirs or StoragePaths().skills_dirs(Path.cwd()))
 
     def _discover(self) -> list[SkillInfo]:
         found: list[SkillInfo] = []

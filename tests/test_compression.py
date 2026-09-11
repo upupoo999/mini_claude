@@ -1,11 +1,8 @@
 """上下文压缩测试：轮次切分 / 窗口化 / Layer0 修复 / 归档 / 分级触发 / restore。"""
 import asyncio
-import os
 import tempfile
 import unittest
 from pathlib import Path
-
-os.environ.setdefault("MINI_CLAUDE_HOME", tempfile.mkdtemp(prefix="mini-claude-ctx-"))
 
 from mini_claude.config.run import RunConfig
 from mini_claude.context.archiver import CompactArchiver

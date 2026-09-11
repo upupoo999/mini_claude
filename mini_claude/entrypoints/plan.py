@@ -11,11 +11,12 @@ import uuid
 from pathlib import Path
 
 from mini_claude.bootstrap.system_prompt import execute_plan_section, plan_mode_section
+from mini_claude.config.paths import StoragePaths
 
 
 def generate_plan_path(cwd: str | None = None) -> str:
-    """plan 文件放工作区 .mini-claude/plans/（用户可直接编辑），唯一名。"""
-    base = Path(cwd or Path.cwd()) / ".mini-claude" / "plans"
+    """plan 文件放工作区 .mini_claude/plans/（用户可直接编辑），唯一名。"""
+    base = StoragePaths().plans_dir(cwd or Path.cwd())
     base.mkdir(parents=True, exist_ok=True)
     return str(base / f"plan-{uuid.uuid4().hex[:8]}.md")
 

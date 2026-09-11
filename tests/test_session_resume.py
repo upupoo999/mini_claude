@@ -1,9 +1,9 @@
 """Session resume 测试：store 持久化 + manager.restore + 跨"进程"续聊。"""
-import os
 import tempfile
 import unittest
 from pathlib import Path
 
+from mini_claude.config.paths import StoragePaths
 from mini_claude.config.run import RunConfig
 from mini_claude.core.messages import SystemMessage, UserMessage
 from mini_claude.core.run import Run
@@ -36,7 +36,7 @@ class AutoApprove:
 class TestSessionResume(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp()
-        os.environ["MINI_CLAUDE_HOME"] = self.tmp   # 会话存到临时目录（沙箱可写）
+        self.paths = StoragePaths(root=Path(self.tmp) / "home")  # 会话存到临时目录
         self.work = Path(self.tmp) / "task"
         self.work.mkdir()
 
@@ -52,8 +52,8 @@ class TestSessionResume(unittest.IsolatedAsyncioTestCase):
     def test_store_roundtrip_and_restore(self):
         """save → load → restore：消息类型与内容保持一致。"""
         msgs = [SystemMessage(content="sys"), UserMessage(content="hi"), ]
-        save_session("sess1", msgs, cwd=str(self.work))
-        loaded = load_session("sess1", str(self.work))
+        save_session("sess1", msgs, cwd=str(self.work), paths=self.paths)
+        loaded = load_session("sess1", str(self.work), paths=self.paths)
         self.assertIsNotNone(loaded)
         self.assertEqual(len(loaded), 2)
         self.assertIsInstance(loaded[0], SystemMessage)
@@ -66,7 +66,7 @@ class TestSessionResume(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager.history[1].content, "hi")
 
     def test_load_missing_returns_none(self):
-        self.assertIsNone(load_session("nonexistent", str(self.work)))
+        self.assertIsNone(load_session("nonexistent", str(self.work), paths=self.paths))
 
     async def test_repl_style_save_then_resume_keeps_history(self):
         """模拟进程重启：run1 保存 → 新 loop restore → run2 能看到 run1 的历史。"""
@@ -75,10 +75,10 @@ class TestSessionResume(unittest.IsolatedAsyncioTestCase):
         session_a = SessionManager("You are a coding agent.")
         await loop_a.run(Run(run_id="a1", task="我叫小明，记住", cwd=self.work),
                          "我叫小明，记住", "You are a coding agent.", session=session_a)
-        save_session("repl-test", loop_a.session.history, cwd=str(self.work))
+        save_session("repl-test", loop_a.session.history, cwd=str(self.work), paths=self.paths)
 
         # 进程 B：恢复 + 第二轮
-        loaded = load_session("repl-test", str(self.work))
+        loaded = load_session("repl-test", str(self.work), paths=self.paths)
         self.assertIsNotNone(loaded)
         session_b = SessionManager("")
         session_b.restore(loaded)
@@ -138,23 +138,18 @@ class TestSessionStoreMetadata(unittest.TestCase):
         import time as _t
         tmp = tempfile.mkdtemp()
         cwd = tmp
-        old = dict(os.environ)
-        os.environ["MINI_CLAUDE_HOME"] = tmp
-        try:
-            save_session("s-aaa", [SystemMessage("s"), UserMessage("第一条消息")],
-                         cwd=cwd)
-            _t.sleep(0.05)
-            save_session("s-bbb", [SystemMessage("s"), UserMessage("第二条消息")],
-                         cwd=cwd)
-            sessions = list_sessions(cwd)
-            self.assertEqual([s["id"] for s in sessions], ["s-bbb", "s-aaa"])
-            self.assertEqual(sessions[0]["first_user"], "第二条消息")
-            self.assertEqual(sessions[0]["n_messages"], 2)
-            self.assertEqual(sessions[0]["n_turns"], 1)   # 只有一条 UserMessage
-            self.assertIsNotNone(sessions[0]["updated_at"])
-        finally:
-            os.environ.clear()
-            os.environ.update(old)
+        paths = StoragePaths(root=Path(tmp) / "home")
+        save_session("s-aaa", [SystemMessage("s"), UserMessage("第一条消息")],
+                     cwd=cwd, paths=paths)
+        _t.sleep(0.05)
+        save_session("s-bbb", [SystemMessage("s"), UserMessage("第二条消息")],
+                     cwd=cwd, paths=paths)
+        sessions = list_sessions(cwd, paths=paths)
+        self.assertEqual([s["id"] for s in sessions], ["s-bbb", "s-aaa"])
+        self.assertEqual(sessions[0]["first_user"], "第二条消息")
+        self.assertEqual(sessions[0]["n_messages"], 2)
+        self.assertEqual(sessions[0]["n_turns"], 1)   # 只有一条 UserMessage
+        self.assertIsNotNone(sessions[0]["updated_at"])
 
 
 if __name__ == "__main__":

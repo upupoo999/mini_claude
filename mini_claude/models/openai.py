@@ -145,8 +145,15 @@ class OpenAIModelProvider:
 
     def __init__(self, config: ModelConfig):
         self._config = config
+        # 显式拒绝「没有 key」：否则 openai SDK 会自己回落读 $OPENAI_API_KEY，
+        # 绕开「配置只来自 config.json」的约定（本地无鉴权服务可填占位串）。
+        if not config.api_key:
+            raise ValueError(
+                "缺少 model.api_key：请在 ~/.mini_claude/config.json 中配置"
+                "（本地无鉴权的服务填任意占位串即可）"
+            )
         self._client = AsyncOpenAI(
-            base_url=config.api_base,
+            base_url=config.base_url,
             api_key=config.api_key,
         )
 
@@ -166,18 +173,17 @@ class OpenAIModelProvider:
         payload = [serialize_message(m) for m in messages]
         tool_schemas = [serialize_tool(t) for t in tools] if tools else None
 
-        kwargs: dict[str, Any] = {
+        # 先铺 extra（用户自定义参数），再覆盖程序自身控制的字段——
+        # 保证 model / messages / stream 这些结构字段不会被配置意外改写。
+        kwargs: dict[str, Any] = dict(self._config.extra)
+        kwargs.update({
             "model": self._config.name,
             "messages": payload,
             "stream": True,
             "stream_options": {"include_usage": True},
-        }
+        })
         if tool_schemas:
             kwargs["tools"] = tool_schemas
-        if self._config.temperature is not None:
-            kwargs["temperature"] = self._config.temperature
-        if self._config.max_tokens is not None:
-            kwargs["max_tokens"] = self._config.max_tokens
 
         stream = await self._client.chat.completions.create(**kwargs)
         return await _accumulate_stream(stream, on_delta=on_delta)

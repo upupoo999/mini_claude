@@ -70,14 +70,14 @@ class TestPermissions(unittest.TestCase):
         """模型用相对路径写 plan 文件也能放行（路径归一化）。"""
         import tempfile
         tmp = tempfile.mkdtemp()
-        p = self.policy("plan", plan=f"{tmp}/.mini-claude/plans/plan-x.md")
+        p = self.policy("plan", plan=f"{tmp}/.mini_claude/plans/plan-x.md")
         # 相对路径 + cwd
         d = p.check(FakeTool("write_file"),
-                    {"file_path": ".mini-claude/plans/plan-x.md"}, cwd=tmp)
+                    {"file_path": ".mini_claude/plans/plan-x.md"}, cwd=tmp)
         self.assertEqual(d.action, "allow", d.reason)
         # 绝对路径
         d2 = p.check(FakeTool("write_file"),
-                     {"file_path": f"{tmp}/.mini-claude/plans/plan-x.md"}, cwd=tmp)
+                     {"file_path": f"{tmp}/.mini_claude/plans/plan-x.md"}, cwd=tmp)
         self.assertEqual(d2.action, "allow")
         # 其他文件仍拒
         d3 = p.check(FakeTool("write_file"), {"file_path": "src/x.py"}, cwd=tmp)

@@ -12,21 +12,20 @@ import time
 from pathlib import Path
 from typing import Any
 
+from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths, ensure_dir
 from mini_claude.core.messages import Message
 from mini_claude.session.store import message_from_dict, message_to_dict
 
 
 class CompactArchiver:
-    def __init__(self, runs_dir: str | Path | None = None):
-        # 与 recorder 共用 runs 目录，按 run_id 分目录；MINI_CLAUDE_HOME 可覆盖（测试/便携）
-        import os
-        base = os.environ.get("MINI_CLAUDE_HOME") or str(Path.home())
-        self._dir = Path(runs_dir or (Path(base) / ".mini-claude" / "runs"))
+    def __init__(self, runs_dir: str | Path | None = None, paths: StoragePaths | None = None):
+        # 与 recorder 共用 runs 目录，按 run_id 分目录；测试用 StoragePaths(root=tmp) 注入
+        base = (paths or DEFAULT_PATHS).runs_dir()
+        self._dir = Path(runs_dir or base)
 
     def _run_dir(self, run_id: str) -> Path:
-        d = self._dir / run_id
-        d.mkdir(parents=True, exist_ok=True)   # 惰性建目录：只在实际写入时创建
-        return d
+        # 惰性建目录：只在实际写入时创建
+        return ensure_dir(self._dir / run_id)
 
     def snapshot(
         self,

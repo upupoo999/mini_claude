@@ -45,7 +45,7 @@ class TestPlanState(unittest.TestCase):
         self.assertFalse(self.plan.is_active)
         self.assertIsNone(self.plan.path)
         self.assertIn("# Execute Plan", prompt)
-        self.assertIn(".mini-claude/plans/plan-", prompt)  # 路径保留在指令里
+        self.assertIn(".mini_claude/plans/plan-", prompt)  # 路径保留在指令里
 
     def test_revise_keeps_active_and_injects_feedback(self):
         self.plan.enter()
@@ -85,13 +85,13 @@ class TestPlanPath(unittest.TestCase):
         p1 = generate_plan_path(tmp)
         p2 = generate_plan_path(tmp)
         self.assertNotEqual(p1, p2)
-        self.assertTrue(str(Path(tmp) / ".mini-claude" / "plans") in p1)
+        self.assertTrue(str(Path(tmp) / ".mini_claude" / "plans") in p1)
 
 
 class TestPlanPermissions(unittest.TestCase):
     def test_plan_mode_blocks_sources_allows_plan_file(self):
         tmp = tempfile.mkdtemp()
-        plan_path = str(Path(tmp) / ".mini-claude" / "plans" / "plan-x.md")
+        plan_path = str(Path(tmp) / ".mini_claude" / "plans" / "plan-x.md")
         policy = DefaultPermissionPolicy(mode="plan", capabilities=CAPS, plan_file_path=plan_path)
 
         # 探索放行
