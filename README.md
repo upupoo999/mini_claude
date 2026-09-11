@@ -12,8 +12,8 @@
 - **分级上下文压缩**：Layer 0 裁剪 → Layer 1 窗口化+摘要 → Layer 2 强制；压缩前全量归档，`/restore` 可回滚
 - **分层沙盒**：L1 软沙盒（超时/进程组 kill/env 白名单/输出上限）+ L2 bwrap 硬隔离（只读根+工作区可写+断网）
 - **会话管理**：多会话持久化，`/resume` 按时间倒排选择；每次启动独立会话
-- **扩展点**：内置工具 / MCP Server / Skill / 只读探索子 agent / Hooks 全部协议化
-- **可观测性**：事件 JSONL 落盘（`--record`）+ `--trace` 轨迹渲染 + `/stats` token 记账（含子 agent）
+- **扩展点**：内置工具 / MCP Server / Skill / Hooks 全部协议化
+- **可观测性**：事件 JSONL 落盘（`--record`）+ `--trace` 轨迹渲染 + `/stats` token 记账
 
 ## 🏗️ 架构
 
@@ -21,7 +21,7 @@
 entrypoints/          CLI / REPL / Plan 状态机
 bootstrap/            Composition Root：组装 model/tools/policy/approval/loop
 transport/            Presenter（渲染）+ ApprovalHandler（审批）
-runtime/              AgentLoop 主循环 / Hooks / 子 agent / 预算守卫
+runtime/              AgentLoop 主循环 / Hooks / 预算守卫
 models/               OpenAI 兼容模型适配器（complete + stream）
 tools/                Tool 协议实现：内置工具 / MCP / 权限 / 检查点
 execution/            执行层：LocalExecEnv（软）/ BwrapExecEnv（硬）
@@ -126,7 +126,7 @@ mini-claude "修复 xxx 的 bug"        # 一次性任务
 mini-claude --record                 # 记录轨迹（runs/<日期>/<id>.jsonl + index）
 mini-claude --trace                  # 列出最近轨迹
 mini-claude --trace <run_id>         # 渲染某次轨迹
-# REPL 内 /stats 查看 token 消耗（含子 agent）
+# REPL 内 /stats 查看 token 消耗
 ```
 
 ## 📁 文档

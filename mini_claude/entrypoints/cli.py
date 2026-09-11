@@ -32,7 +32,7 @@ from mini_claude.transport.presenter import MultiSink, RichPresenter
 
 from .repl import run_repl
 
-DEFAULT_TOOLS = ["read_file", "write_file", "edit_file", "run_shell", "grep_search", "list_files", "write_memory", "read_skill", "delegate_task"]
+DEFAULT_TOOLS = ["read_file", "write_file", "edit_file", "run_shell", "grep_search", "list_files", "write_memory", "read_skill"]
 
 HELP = """\
 Usage: mini-claude [options] [prompt]
@@ -215,7 +215,6 @@ def run_cli() -> None:
         plan_file=plan_path,
         mcp_servers=mcp_servers,
         bash_env=bash_env,
-        stats_ledger=stats_ledger,
     )
     loop.stats_ledger = stats_ledger
 

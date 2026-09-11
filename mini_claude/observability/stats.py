@@ -60,8 +60,6 @@ class StatsLedger:
             "total_tokens": 0,
             "reasoning_tokens": 0,
             "cached_tokens": 0,
-            "subagent_calls": 0,
-            "subagent_tokens": 0,
         }
         for r in rows:
             s["prompt_tokens"] += r.get("prompt_tokens", 0)
@@ -69,9 +67,6 @@ class StatsLedger:
             s["total_tokens"] += r.get("total_tokens", 0)
             s["reasoning_tokens"] += r.get("reasoning_tokens", 0)
             s["cached_tokens"] += r.get("cached_tokens", 0)
-            if r.get("source") == "subagent":
-                s["subagent_calls"] += 1
-                s["subagent_tokens"] += r.get("total_tokens", 0)
         s["models"] = {}
         for r in rows:
             m = r.get("model", "?")
@@ -82,10 +77,9 @@ class StatsLedger:
 class StatsHook(BaseHook):
     """after_model_call → 记账（可观测性通过 hooks 接入的示例）。"""
 
-    def __init__(self, ledger: StatsLedger, model: str = "?", source: str = "main") -> None:
+    def __init__(self, ledger: StatsLedger, model: str = "?") -> None:
         self._ledger = ledger
         self._model = model
-        self._source = source
 
     async def after_model_call(
         self, messages: list[Message], response: ModelResponse
@@ -96,7 +90,6 @@ class StatsHook(BaseHook):
         self._ledger.append({
             "ts": int(time.time()),
             "model": self._model,
-            "source": self._source,
             "prompt_tokens": u.prompt_tokens,
             "completion_tokens": u.completion_tokens,
             "total_tokens": u.total_tokens,

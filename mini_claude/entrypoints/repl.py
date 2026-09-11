@@ -64,7 +64,7 @@ def _print_help() -> None:
             ("/undo [N]", "列出文件修改检查点；N=回滚最近第 N 条，q 取消"),
         ]),
         ("Stats", [
-            ("/stats", "本次启动 token 消耗（含子 agent 调用）"),
+            ("/stats", "本次启动 token 消耗"),
             ("/status", "当前状态：模式 / 会话 id / 模型 / MCP / 技能"),
             ("/verbose", "切换工具结果展开/折叠（默认折叠，对齐 Codex）"),
             ("/mode [mode]", "查看/切换权限模式：default / acceptEdits / bypassPermissions / dontAsk"),
@@ -411,10 +411,6 @@ def _cmd_stats(loop) -> bool:
     _console.print(f"  total      {s['total_tokens']:>8} tokens")
     if s["cached_tokens"]:
         _console.print(f"  cached     {s['cached_tokens']:>8} tokens saved（不计入 total）")
-    if s["subagent_calls"]:
-        _console.print(
-            f"  subagent   {s['subagent_calls']:>6} 次调用 / {s['subagent_tokens']:>8} tokens"
-        )
     if s["models"]:
         _console.print("  models     " + ", ".join(f"{m}×{c}" for m, c in s["models"].items()))
     return True

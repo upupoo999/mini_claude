@@ -70,7 +70,7 @@ async def run_task(
         model=model_config,
         system_prompt=DEFAULT_SYSTEM_PROMPT,
         tools=["read_file", "write_file", "edit_file", "run_shell", "grep_search",
-               "list_files", "read_skill", "delegate_task"],
+               "list_files", "read_skill"],
         permission_mode="bypassPermissions",   # 容器内隔离，放行编辑
     )
     # ledger 放临时目录（避免写 ~/.mini_claude，容器/沙箱内也可写）

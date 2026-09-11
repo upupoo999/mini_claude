@@ -15,15 +15,12 @@ from mini_claude.context.skill_source import SkillSource
 from mini_claude.context.claude_md import ClaudeMdSource
 from mini_claude.context.memory import MemorySource
 from mini_claude.context.summarizer import LLMSummarizer
-from mini_claude.observability.stats import StatsLedger
 from mini_claude.core.protocols import ApprovalHandler, Delta, ModelProvider
 from mini_claude.models.openai import OpenAIModelProvider
 from mini_claude.runtime.hooks import BaseHook, HookDispatcher
 from mini_claude.runtime.loop import AgentLoop
-from mini_claude.runtime.subagent import run_subagent
 from mini_claude.tools.builtin import register_builtin_tools
 from mini_claude.tools.builtin.skill import SkillLibrary, make_read_skill_tool
-from mini_claude.tools.builtin.delegate import make_delegate_task_tool
 from mini_claude.execution import ExecutionEnv
 from mini_claude.tools.checkpoint import CheckpointManager
 from mini_claude.tools.executor import ToolExecutor
@@ -83,7 +80,6 @@ def create_agent(
     checkpoint_root: str | None = None,  # 覆盖检查点存储根（测试用）；None → 默认 ~/.mini_claude/projects
     skills_dirs: list[Path] | None = None,  # 覆盖技能目录（测试用）；None → 项目+用户默认
     bash_env: ExecutionEnv | None = None,  # 执行后端（默认 LocalExecEnv；L2 注入 BwrapExecEnv）
-    stats_ledger: StatsLedger | None = None,  # 子 agent 记账（None → 不计）
 ) -> AgentLoop:
     # 模型
     model_provider = model or OpenAIModelProvider(config.model)
@@ -94,13 +90,6 @@ def create_agent(
     skill_library = SkillLibrary(skills_dirs)
     registry.register(make_read_skill_tool(skill_library))  # Skill：内容按需
 
-    # Subagent：委托只读探索（复用同一个模型，独立上下文/预算）
-    async def _delegate(task, cwd, on_progress=None):
-        return await run_subagent(
-            model=model_provider, task=task, cwd=cwd, on_progress=on_progress,
-            ledger=stats_ledger, model_name=config.model.name,
-        )
-    registry.register(make_delegate_task_tool(_delegate))
     checkpoints = CheckpointManager(
         root=Path(checkpoint_root) if checkpoint_root else None
     )

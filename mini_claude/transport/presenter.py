@@ -31,12 +31,12 @@ from mini_claude.core.events import (
 _ICONS = {
     "run_shell": "💻", "read_file": "📖", "write_file": "✏️", "edit_file": "🔧",
     "list_files": "📁", "grep_search": "🔍",
-    "delegate_task": "🤖", "read_skill": "🎓", "write_memory": "🧠",
+    "read_skill": "🎓", "write_memory": "🧠",
 }
 _FRIENDLY = {
     "run_shell": "Bash", "read_file": "Read", "write_file": "Write",
     "edit_file": "Edit", "grep_search": "Grep", "list_files": "List",
-    "delegate_task": "Agent", "read_skill": "Skill",
+    "read_skill": "Skill",
     "write_memory": "Memory",
 }
 
