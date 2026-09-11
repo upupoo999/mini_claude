@@ -18,7 +18,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from mini_claude.core.messages import SystemMessage
+from mini_claude.core.messages import SystemMessage, UserMessage
 from mini_claude.config.run import RunConfig
 from mini_claude.transport.approval import terminal_interrupt
 from mini_claude.transport.presenter import RichPresenter, render_logo

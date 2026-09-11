@@ -1,6 +1,7 @@
 """Session resume 测试：store 持久化 + manager.restore + 跨"进程"续聊。"""
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from mini_claude.config.paths import StoragePaths
@@ -112,6 +113,36 @@ class TestSessionResume(unittest.IsolatedAsyncioTestCase):
             await loop.run(run, "t", "s", run_config=RunConfig(max_turns=1))
         self.assertIn("turn limit", str(ctx.exception))
         self.assertEqual(run.status.value, "aborted")
+
+
+class TestReplResumeCommand(unittest.TestCase):
+    """回归：`/resume` 读会话时用了 UserMessage 却没 import → NameError，会话根本进不去。"""
+
+    def test_resume_by_index_returns_restored_session(self):
+        from mini_claude.entrypoints import repl
+
+        msgs = [SystemMessage(content="old sys"), UserMessage(content="第一轮")]
+        sessions = [{"id": "s-abc", "updated_at": 0, "first_user": "第一轮", "n_turns": 1}]
+        with mock.patch.object(repl, "list_sessions", return_value=sessions), \
+             mock.patch.object(repl, "load_session", return_value=msgs), \
+             mock.patch.object(repl._console, "print"):
+            got = repl._cmd_resume("/resume 1", "NEW SYSTEM")
+
+        self.assertIsNotNone(got)
+        sid, session = got
+        self.assertEqual(sid, "s-abc")
+        self.assertEqual(len(session.history), 2)
+        # system 换成当前 prompt，用户消息原样恢复
+        self.assertEqual(session.history[0].content, "NEW SYSTEM")
+        self.assertEqual(session.history[1].content, "第一轮")
+
+    def test_resume_bad_index_cancels(self):
+        from mini_claude.entrypoints import repl
+
+        sessions = [{"id": "s-abc", "updated_at": 0, "first_user": "x", "n_turns": 1}]
+        with mock.patch.object(repl, "list_sessions", return_value=sessions), \
+             mock.patch.object(repl._console, "print"):
+            self.assertIsNone(repl._cmd_resume("/resume 9", "sys"))
 
 
 class TestResumeIdResolution(unittest.TestCase):
