@@ -261,7 +261,8 @@ class DefaultPermissionPolicy(PermissionPolicy):
         if m == "plan":
             return self._check_plan(tool, args, self._cwd)
         if m == "dontAsk":
-            d = self._decide_default(tool, args, self._cwd)
+            # mode=None：外层前缀已经说了是 dontAsk，理由里不用再重复模式名
+            d = self._decide_default(tool, args, self._cwd, mode=None)
             if d.action == "ask":
                 return _deny(f"dontAsk auto-deny: {d.reason}")
             return d
@@ -271,7 +272,7 @@ class DefaultPermissionPolicy(PermissionPolicy):
             if tool.name != "run_shell" and (caps is None or not caps.read_only):
                 return _allow("acceptEdits auto-allow")
             # run_shell / 只读工具 → 走默认检查
-            return self._decide_default(tool, args, self._cwd)
+            return self._decide_default(tool, args, self._cwd, mode="acceptEdits")
 
         # ③ default：能力 + 工具特定检查 + fail-closed
         return self._decide_default(tool, args, self._cwd)
@@ -343,7 +344,15 @@ class DefaultPermissionPolicy(PermissionPolicy):
 
     # ── default / 兜底决策 ──────────────────────────────────
 
-    def _decide_default(self, tool: Tool, args: dict, cwd: str | None = None) -> PermissionDecision:
+    def _decide_default(
+        self,
+        tool: Tool,
+        args: dict,
+        cwd: str | None = None,
+        mode: str | None = "default",
+    ) -> PermissionDecision:
+        """默认/兜底决策。mode 只用于「为什么需要 allow 规则」这句理由的措辞，
+        None = 调用方已在原因前缀里说明模式（dontAsk），不再重复。"""
         caps = self._caps_for(tool)
 
         # 工具特定检查（危险命令 / 敏感路径 / 工作区边界）——必须先于只读放行，
@@ -360,8 +369,9 @@ class DefaultPermissionPolicy(PermissionPolicy):
         if caps is not None and caps.is_destructive:
             return _ask(f"destructive tool: {tool.name}")
 
-        # fail-closed：默认 ask
-        return _ask(f"no allow rule for {tool.name} in default mode")
+        # fail-closed：默认 ask（措辞带上真实模式：dontAsk / acceptEdits 下原来会错写成 default）
+        where = f" in {mode} mode" if mode else ""
+        return _ask(f"no allow rule for {tool.name}{where}")
 
     def _tool_specific_check(
         self, tool: Tool, args: dict, cwd: str | None = None

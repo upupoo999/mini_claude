@@ -59,6 +59,26 @@ class TestPermissions(unittest.TestCase):
         self.assertEqual(p.check(FakeTool("run_shell"), {"command": "rm -rf /tmp/x"}).action, "deny")
         self.assertEqual(p.check(FakeTool("read_file"), {}).action, "allow")
 
+    def test_dont_ask_reason_names_the_real_mode(self):
+        """回归：dontAsk 下的拒绝原因不能写成 "in default mode"（实测撞上）。"""
+        p = self.policy("dontAsk")
+        d = p.check(FakeTool("run_shell"), {"command": "ls -la"})
+        self.assertEqual(d.action, "deny")
+        self.assertIn("no allow rule for run_shell", d.reason)
+        self.assertNotIn("default mode", d.reason)
+
+    def test_default_reason_keeps_mode_label(self):
+        p = self.policy("default")
+        d = p.check(FakeTool("run_shell"), {"command": "ls -la"})
+        self.assertEqual(d.action, "ask")
+        self.assertIn("in default mode", d.reason)
+
+    def test_accept_edits_reason_names_its_own_mode(self):
+        p = self.policy("acceptEdits")
+        d = p.check(FakeTool("run_shell"), {"command": "ls -la"})
+        self.assertEqual(d.action, "ask")
+        self.assertIn("in acceptEdits mode", d.reason)
+
     def test_plan_mode(self):
         p = self.policy("plan", plan="/tmp/plan.md")
         self.assertEqual(p.check(FakeTool("read_file"), {"file_path": "a.py"}).action, "allow")

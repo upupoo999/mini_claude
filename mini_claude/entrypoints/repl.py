@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
+import re
 import sys
 import threading
 import time
@@ -97,10 +99,33 @@ def _print_help() -> None:
     ))
 
 
+def _suggest_command(line: str) -> str:
+    """给拼错的 /命令 猜一个最接近的候选；猜不到返回空串。"""
+    word = line.split()[0].lstrip("/")
+    if Path("/" + word).exists():   # /tmp、/home … 是真实路径，别硬凑一个命令
+        return ""
+    pool = [c.lstrip("/") for c in _COMMANDS]
+    matches = difflib.get_close_matches(word, pool, n=1, cutoff=0.6)
+    if matches and matches[0] != word:
+        return f"（你是不是想输入 /{matches[0]}？）"
+    return ""
+
+
 def _looks_like_command(line: str) -> bool:
-    """形如 /xxx 的未知命令（无空格）→ 本地拒绝，不发给模型。"""
-    import re
-    return bool(re.match(r"^/[a-zA-Z][\w-]*$", line))
+    """这一行是不是「想敲命令但敲错了」→ 本地拒绝，别拿去调模型。
+
+    两种形态都算：
+      - `/foo`（无空格）：一定是命令意图
+      - `/foo bar`（有空格）：只有 `foo` 像命令名、且 `/foo` 不是真实路径时才算 ——
+        否则 `/tmp 是什么`、`/home/u/x 看一下` 这类本来就是发给模型的话
+        （实测：`/model default` 原来会被当普通消息发出去，白烧 token）
+    """
+    if re.match(r"^/[a-zA-Z][\w-]*$", line):
+        return True
+    m = re.match(r"^/([a-zA-Z][\w-]*)\s+\S", line)
+    if not m:
+        return False
+    return not Path("/" + m.group(1)).exists()
 
 
 def _fmt_ts(ts: int) -> str:
@@ -616,7 +641,10 @@ async def run_repl(
                 continue
             # 未知 / 命令（形如 /xxx）本地拒绝，不发给模型（防拼错 /execute → 模型误执行）
             if _looks_like_command(line):
-                _console.print(f"[yellow]未知命令: {line}（/help 查看）[/yellow]")
+                cmd = line.split()[0]
+                _console.print(
+                    f"[yellow]未知命令: {cmd}{_suggest_command(line)}（/help 查看全部命令）[/yellow]"
+                )
                 continue
             # 其他（如 "/tmp 是什么"）照常发给模型
 

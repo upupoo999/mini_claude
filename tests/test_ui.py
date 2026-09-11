@@ -83,6 +83,18 @@ class TestUnknownCommand(unittest.TestCase):
         self.assertTrue(_looks_like_command("/foo"))
         self.assertFalse(_looks_like_command("/tmp 是什么"))  # 正常提问 → 发给模型
         self.assertFalse(_looks_like_command("读一下 /tmp"))
+        # 带参数的未知命令也要拦住（实测 `/model default` 原来被当普通消息发给模型）
+        self.assertTrue(_looks_like_command("/model default"))
+        self.assertTrue(_looks_like_command("/permissions"))
+        self.assertFalse(_looks_like_command("/home/xiqian/proj 看一下"))  # 路径 → 发给模型
+        self.assertFalse(_looks_like_command("/etc 里有什么"))             # 路径 → 发给模型
+
+    def test_suggest_command(self):
+        from mini_claude.entrypoints.repl import _suggest_command
+        self.assertIn("/mode", _suggest_command("/model default"))
+        self.assertIn("/execute", _suggest_command("/excute"))
+        self.assertEqual(_suggest_command("/nonexistentcmd"), "")  # 差太远 → 不乱猜
+        self.assertEqual(_suggest_command("/tmp"), "")             # 真实路径 → 不联想
 
 
 class TestApprovalPreview(unittest.TestCase):
