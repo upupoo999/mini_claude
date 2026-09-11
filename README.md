@@ -122,10 +122,12 @@ mini-claude --trace <run_id>         # 渲染某次轨迹
 
 ## 📁 文档
 
-详见 `docs/`（day1-6 设计记录、架构、沙盒、手动测试计划）。
+入口见 `docs/README.md`。现状文档：`architecture.md`（全局架构）· `modules.md`（模块拆解）· `tech-debt.md`（已知问题）· `sandbox.md` · `mcp.md` · `eval.md` · `manual-test.md`；面试素材见 `interview-review.md` / `problems-and-solutions.md`；历史文档归档在 `docs/legacy/`。
+
+> `docs/`、`specs/`、`CONTRIBUTING.md` 为本地开发文档，未纳入版本库（见 `.gitignore`）。
 
 ## ✅ 测试
 
 ```bash
-python -m unittest discover -s tests   # 191 个测试
+python -m unittest discover -s tests   # 201 个测试（unittest discover 实测）
 ```

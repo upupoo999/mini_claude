@@ -15,8 +15,9 @@ build/
 venv/
 .venv/
 
-# Project
+# Project (运行时数据；旧名 .mini-claude 迁移期保留)
 .mini-claude/
+.mini_claude/
 
 # Docs (local planning docs, not tracked)
 docs/
@@ -25,3 +26,8 @@ docs/
 bench-results/
 logs/
 .pytest*/
+
+AGENTS.md
+
+CONTRIBUTING.md
+specs/
