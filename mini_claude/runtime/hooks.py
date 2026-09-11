@@ -5,6 +5,10 @@
 - HookMatcher：给某个 hook 挂一个 matcher（按工具名过滤，官方同款规则）
 - HookDispatcher：按注册顺序调度，支持「决策聚合 + 参数管道」
 
+调度面向 `Hook` 协议（不是 BaseHook）：用 getattr 取控制点方法，取不到就视为空实现，
+所以「只实现 after_model_call 的 StatsHook」这种对象也完全合规；若某个对象一个已知
+控制点都没有，打一次 warning（多半是接错线了）。
+
 Matcher 匹配规则（照抄官方）：
 - 仅含 [A-Za-z0-9_\\- ,|] 的 matcher → 精确字符串集合，| 或 , 分隔
 - "*" / 空 / None → 匹配所有事件
@@ -16,6 +20,7 @@ Matcher 匹配规则（照抄官方）：
 """
 from __future__ import annotations
 
+import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,6 +28,7 @@ from typing import Any
 
 from mini_claude.core.messages import Message
 from mini_claude.core.protocols import (
+    Hook,
     HookToolDecision,
     ModelResponse,
     Tool,
@@ -31,8 +37,35 @@ from mini_claude.core.protocols import (
 )
 from mini_claude.core.run import Run, RunStatus
 
+logger = logging.getLogger(__name__)
+
 # 纯字符集合（精确匹配）：字母数字 _ - 空格 , |
 _EXACT_CHARS = re.compile(r"^[A-Za-z0-9_\- ,|]*$")
+
+# Hook 协议里的全部控制点方法名（用于容错调度与「接错线」检查）。
+_HOOK_METHODS = (
+    "on_user_prompt",
+    "before_model_call",
+    "after_model_call",
+    "before_tool_call",
+    "after_tool_call",
+    "on_run_end",
+)
+
+
+def _hook_method(hook: object, name: str):
+    """取 hook 上的某个控制点方法；不存在（或不可调用）→ None（视为空实现）。"""
+    fn = getattr(hook, name, None)
+    return fn if callable(fn) else None
+
+
+def _warn_if_not_hook(hook: object) -> None:
+    """一个已知控制点都没有 → 多半是接错线，warning 但不中断。"""
+    if not any(_hook_method(hook, name) for name in _HOOK_METHODS):
+        logger.warning(
+            "hook %s 没有任何已知控制点方法（%s），已按空实现处理",
+            type(hook).__name__, "/".join(_HOOK_METHODS),
+        )
 
 
 class BaseHook:
@@ -85,7 +118,7 @@ class ProtectDotenvHook(BaseHook):
 @dataclass
 class HookMatcher:
     """把一个 hook 与一个 matcher 绑定。matcher=None 匹配所有。"""
-    hook: BaseHook
+    hook: Hook
     matcher: str | None = None
 
 
@@ -101,15 +134,18 @@ def _matches(matcher: str | None, name: str) -> bool:
 
 
 class HookDispatcher:
-    def __init__(self, hooks: list[BaseHook | HookMatcher] | None = None):
+    def __init__(self, hooks: list[Hook | HookMatcher] | None = None):
         self._hooks: list[HookMatcher] = []
         for h in hooks or []:
             if isinstance(h, HookMatcher):
                 self._hooks.append(h)
             else:
                 self._hooks.append(HookMatcher(hook=h))
+        for m in self._hooks:
+            _warn_if_not_hook(m.hook)
 
-    def add(self, hook: BaseHook, matcher: str | None = None) -> None:
+    def add(self, hook: Hook, matcher: str | None = None) -> None:
+        _warn_if_not_hook(hook)
         self._hooks.append(HookMatcher(hook=hook, matcher=matcher))
 
     @property
@@ -121,22 +157,31 @@ class HookDispatcher:
     async def on_user_prompt(self, task: str) -> str | None:
         extras = []
         for m in self._hooks:
-            extra = await m.hook.on_user_prompt(task)
+            fn = _hook_method(m.hook, "on_user_prompt")
+            if fn is None:
+                continue
+            extra = await fn(task)
             if extra:
                 extras.append(extra)
         return "\n\n".join(extras) if extras else None
 
     async def before_model_call(self, messages, tools) -> None:
         for m in self._hooks:
-            await m.hook.before_model_call(messages, tools)
+            fn = _hook_method(m.hook, "before_model_call")
+            if fn is not None:
+                await fn(messages, tools)
 
     async def after_model_call(self, messages, response) -> None:
         for m in self._hooks:
-            await m.hook.after_model_call(messages, response)
+            fn = _hook_method(m.hook, "after_model_call")
+            if fn is not None:
+                await fn(messages, response)
 
     async def on_run_end(self, run: Run, status: RunStatus) -> None:
         for m in self._hooks:
-            await m.hook.on_run_end(run, status)
+            fn = _hook_method(m.hook, "on_run_end")
+            if fn is not None:
+                await fn(run, status)
 
     # ── 工具级：matcher 过滤 + 决策聚合 ─────────────────────
 
@@ -149,7 +194,10 @@ class HookDispatcher:
         for m in self._hooks:
             if not _matches(m.matcher, tool.name):
                 continue
-            d = await m.hook.before_tool_call(tool, current, ctx)
+            fn = _hook_method(m.hook, "before_tool_call")
+            if fn is None:
+                continue
+            d = await fn(tool, current, ctx)
             if d is None:
                 continue
             if d.action == "deny":
@@ -167,4 +215,6 @@ class HookDispatcher:
         for m in self._hooks:
             if not _matches(m.matcher, tool.name):
                 continue
-            await m.hook.after_tool_call(tool, args, result, ctx)
+            fn = _hook_method(m.hook, "after_tool_call")
+            if fn is not None:
+                await fn(tool, args, result, ctx)

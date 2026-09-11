@@ -17,7 +17,6 @@ from pathlib import Path
 from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths
 from mini_claude.core.messages import Message
 from mini_claude.core.protocols import ModelResponse
-from mini_claude.runtime.hooks import BaseHook
 
 
 class StatsLedger:
@@ -74,8 +73,12 @@ class StatsLedger:
         return s
 
 
-class StatsHook(BaseHook):
-    """after_model_call → 记账（可观测性通过 hooks 接入的示例）。"""
+class StatsHook:
+    """after_model_call → 记账（可观测性通过 hooks 接入的示例）。
+
+    只实现 Hook 协议里的一个控制点：符合结构化协议（不继承任何基类），
+    因此 observability 不依赖 runtime。
+    """
 
     def __init__(self, ledger: StatsLedger, model: str = "?") -> None:
         self._ledger = ledger
