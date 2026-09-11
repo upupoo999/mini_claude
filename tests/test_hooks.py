@@ -15,6 +15,7 @@ from mini_claude.core.run import Run, RunStatus
 from mini_claude.models.mock import MockModel
 from mini_claude.runtime.hooks import BaseHook, HookDispatcher, _matches
 from mini_claude.runtime.loop import AgentLoop
+from mini_claude.session.manager import SessionManager
 from mini_claude.tools.builtin import register_builtin_tools
 from mini_claude.tools.executor import ToolExecutor
 from mini_claude.tools.permissions import DefaultPermissionPolicy, PermissionRule, ToolCapabilities
@@ -169,6 +170,7 @@ class TestHooksIntegration(unittest.IsolatedAsyncioTestCase):
             executor=self.executor,
             policy=policy,
             approval=AutoApprove(),
+            session_factory=SessionManager,
             tool_names=TOOL_NAMES,
             run_config=RunConfig(),
             hooks=HookDispatcher(hooks),

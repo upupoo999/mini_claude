@@ -47,6 +47,7 @@ class TestSessionResume(unittest.IsolatedAsyncioTestCase):
             model=model, registry=registry, executor=ToolExecutor(registry),
             policy=DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS),
             approval=AutoApprove(), tool_names=TOOL_NAMES, run_config=RunConfig(),
+            session_factory=SessionManager,
         )
 
     def test_store_roundtrip_and_restore(self):

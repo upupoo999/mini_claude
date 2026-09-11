@@ -1,8 +1,9 @@
 """runtime/loop —— AgentLoop 主循环。
 
 模型回合 + 工具回合，直到模型不再调用工具。
-只依赖 core 协议（ModelProvider / ToolRegistry / ToolExecutor / PermissionPolicy /
-ApprovalHandler / HookDispatcher），具体实现由 bootstrap 注入。
+只依赖 core 协议（ModelProvider / ToolCatalog / ToolRunner / ContextProvider /
+SessionFactory / PermissionPolicy / ApprovalHandler / DenialTracker），
+具体实现由 bootstrap 注入 —— 本文件不认识任何具体实现类。
 
 设计要点：
 - 权限检查是 loop 的直接步骤（核心行为，不可关闭），hooks 是可选扩展
@@ -16,7 +17,6 @@ from dataclasses import dataclass
 from typing import Callable, Literal
 
 from mini_claude.config.run import RunConfig
-from mini_claude.context.assembler import ContextAssembler
 from mini_claude.core.events import (
     Event,
     ModelCallCompleted,
@@ -30,16 +30,20 @@ from mini_claude.core.messages import ToolCall
 from mini_claude.core.protocols import (
     Delta,
     ApprovalHandler,
+    ContextProvider,
+    DenialTracker,
     ModelProvider,
     ModelResponse,
     PermissionPolicy,
+    SessionFactory,
+    SessionView,
+    Tool,
+    ToolCatalog,
     ToolContext,
     ToolResult,
+    ToolRunner,
 )
 from mini_claude.core.run import Run, RunStatus
-from mini_claude.session.manager import SessionManager
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.registry import ToolRegistry
 from .budget import BudgetGuard
 from .hooks import HookDispatcher
 from .state import MAX_DENIALS, RunState
@@ -50,30 +54,31 @@ class AgentLoop:
         self,
         *,
         model: ModelProvider,
-        registry: ToolRegistry,
-        executor: ToolExecutor,
+        registry: ToolCatalog,
+        executor: ToolRunner,
         policy: PermissionPolicy,
         approval: ApprovalHandler,
+        session_factory: SessionFactory,
         tool_names: list[str],
         run_config: RunConfig,
         hooks: HookDispatcher | None = None,
         event_sink: Callable[[Event], None] | None = None,
         delta_sink: Callable[[Delta], None] | None = None,
-        assembler: ContextAssembler | None = None,
+        assembler: ContextProvider | None = None,
     ):
-        self._assembler = assembler
         self._model = model
         self._registry = registry
         self._executor = executor
         self._policy = policy
         self._approval = approval
+        self._session_factory = session_factory
         self._tool_names = tool_names
         self._run_config = run_config
         self._hooks = hooks or HookDispatcher()
         self._assembler = assembler
         self._event_sink = event_sink
         self._delta_sink = delta_sink
-        self.session: SessionManager | None = None  # 最近一次运行的会话（测试/观察用）
+        self.session: SessionView | None = None  # 最近一次运行的会话（测试/观察用）
 
     # ── 事件 ────────────────────────────────────────────────
 
@@ -88,7 +93,7 @@ class AgentLoop:
         run: Run,
         task: str,
         system_prompt: str,
-        session: SessionManager | None = None,
+        session: SessionView | None = None,
         run_config: RunConfig | None = None,
     ) -> ModelResponse:
         """运行一个 Run。
@@ -97,7 +102,7 @@ class AgentLoop:
         不传则新建（benchmark 每任务独立）。
         """
         if session is None:
-            session = SessionManager(system_prompt)
+            session = self._session_factory(system_prompt)
         # UserPromptSubmit 钩子：允许在用户消息进入模型前注入上下文（如项目规范）
         extra = await self._hooks.on_user_prompt(task)
         if extra:
@@ -137,7 +142,7 @@ class AgentLoop:
 
     async def _agentic_loop(
         self,
-        session: SessionManager,
+        session: SessionView,
         state: RunState,
         budget: BudgetGuard,
         run: Run,
@@ -220,7 +225,7 @@ class AgentLoop:
 
     async def _prepare_tool_call(
         self,
-        state: RunState,
+        state: DenialTracker,
         run: Run,
         tc: ToolCall,
     ) -> _ToolCallPlan:

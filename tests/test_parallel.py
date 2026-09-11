@@ -17,6 +17,7 @@ from mini_claude.core.protocols import ToolContext, ToolResult
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
 from mini_claude.runtime.loop import AgentLoop
+from mini_claude.session.manager import SessionManager
 from mini_claude.tools.base import BuiltinTool
 from mini_claude.tools.builtin import register_builtin_tools
 from mini_claude.tools.executor import ToolExecutor
@@ -86,6 +87,7 @@ class TestControlledParallelism(unittest.IsolatedAsyncioTestCase):
         return AgentLoop(
             model=model, registry=self.registry, executor=self.executor,
             policy=policy, approval=AutoApprove(), tool_names=TOOL_NAMES + [t.name for t in extra_tools],
+            session_factory=SessionManager,
             run_config=RunConfig(),
         )
 

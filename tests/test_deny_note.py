@@ -7,6 +7,7 @@ from mini_claude.config.run import RunConfig
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
 from mini_claude.runtime.loop import AgentLoop
+from mini_claude.session.manager import SessionManager
 from mini_claude.tools.builtin import register_builtin_tools
 from mini_claude.tools.executor import ToolExecutor
 from mini_claude.tools.permissions import DefaultPermissionPolicy
@@ -36,6 +37,7 @@ class TestDenyNote(unittest.IsolatedAsyncioTestCase):
             executor=ToolExecutor(reg),
             policy=DefaultPermissionPolicy(mode="default", capabilities=caps),
             approval=_NoteDeny(),
+            session_factory=SessionManager,
             tool_names=["run_shell"],
             run_config=RunConfig(),
         )

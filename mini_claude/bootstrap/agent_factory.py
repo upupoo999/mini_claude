@@ -19,6 +19,7 @@ from mini_claude.core.protocols import ApprovalHandler, Delta, ModelProvider
 from mini_claude.models.openai import OpenAIModelProvider
 from mini_claude.runtime.hooks import BaseHook, HookDispatcher
 from mini_claude.runtime.loop import AgentLoop
+from mini_claude.session.manager import SessionManager
 from mini_claude.tools.builtin import register_builtin_tools
 from mini_claude.tools.builtin.skill import SkillLibrary, make_read_skill_tool
 from mini_claude.execution import ExecutionEnv
@@ -127,6 +128,7 @@ def create_agent(
         executor=executor,
         policy=policy,
         approval=approval,
+        session_factory=SessionManager,
         tool_names=config.tools,
         run_config=run_config,
         event_sink=event_sink,

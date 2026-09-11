@@ -19,6 +19,7 @@ from mini_claude.core.protocols import ToolContext, ToolResult
 from mini_claude.core.run import Run, RunStatus
 from mini_claude.models.mock import MockModel
 from mini_claude.runtime.loop import AgentLoop, RunAborted
+from mini_claude.session.manager import SessionManager
 from mini_claude.tools.builtin import register_builtin_tools
 from mini_claude.tools.executor import ToolExecutor
 from mini_claude.tools.permissions import DefaultPermissionPolicy, PermissionRule, ToolCapabilities
@@ -57,6 +58,7 @@ class TestAgentLoop(unittest.IsolatedAsyncioTestCase):
             executor=self.executor,
             policy=policy,
             approval=AutoApprove(),
+            session_factory=SessionManager,
             tool_names=TOOL_NAMES,
             run_config=run_config or RunConfig(),
             event_sink=(events.append if events is not None else None),
@@ -198,6 +200,7 @@ class TestFullStack(unittest.IsolatedAsyncioTestCase):
         loop = AgentLoop(
             model=model, registry=self.registry, executor=self.executor,
             policy=policy, approval=AutoApprove(), tool_names=TOOL_NAMES,
+            session_factory=SessionManager,
             run_config=RunConfig(), event_sink=recorder, assembler=assembler,
         )
         run = Run(run_id="fullstack1", task="say hi", cwd=self.work)
@@ -222,8 +225,6 @@ class TestSessionReuse(unittest.IsolatedAsyncioTestCase):
         self.executor = ToolExecutor(self.registry)
 
     async def test_multiturn_keeps_history(self):
-        from mini_claude.session.manager import SessionManager
-
         policy = DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS)
         model = MockModel([
             "收到：我叫小明",
@@ -232,6 +233,7 @@ class TestSessionReuse(unittest.IsolatedAsyncioTestCase):
         loop = AgentLoop(
             model=model, registry=self.registry, executor=self.executor,
             policy=policy, approval=AutoApprove(), tool_names=TOOL_NAMES,
+            session_factory=SessionManager,
             run_config=RunConfig(),
         )
         session = SessionManager("You are a coding agent.")
@@ -265,6 +267,7 @@ class TestSessionIndependent(unittest.IsolatedAsyncioTestCase):
         loop = AgentLoop(
             model=model, registry=self.registry, executor=self.executor,
             policy=policy, approval=AutoApprove(), tool_names=TOOL_NAMES,
+            session_factory=SessionManager,
             run_config=RunConfig(),
         )
         r1 = Run(run_id="r1", task="t1", cwd=self.work)
