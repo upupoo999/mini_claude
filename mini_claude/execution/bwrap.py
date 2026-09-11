@@ -13,14 +13,12 @@
 from __future__ import annotations
 
 import logging
-import os
 import shutil
-import signal
 import subprocess
 from pathlib import Path
 
 from .base import ExecResult
-from .local import DEFAULT_MAX_OUTPUT_CHARS, sanitize_env
+from .local import DEFAULT_MAX_OUTPUT_CHARS, run_command, sanitize_env
 
 logger = logging.getLogger(__name__)
 
@@ -76,11 +74,6 @@ class BwrapExecEnv:
             args.append("--unshare-net")
         return args
 
-    def _cap(self, text: str) -> str:
-        if len(text) <= self._max_output:
-            return text
-        return text[: self._max_output] + f"\n[... truncated at {self._max_output} chars]"
-
     async def run(
         self,
         command: str,
@@ -90,50 +83,10 @@ class BwrapExecEnv:
         if not self._net_isolated and not self._allow_network:
             logger.warning("bwrap network isolation unavailable — sharing host network")
 
-        cmd = self._args() + ["/bin/sh", "-c", command]
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                env=self._env,
-                start_new_session=True,
-            )
-        except Exception as e:
-            return ExecResult(ok=False, output=f"Error: {e}", returncode=-1)
-
-        try:
-            out, err = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-            proc.wait()
-            for f in (proc.stdout, proc.stderr):
-                if f is not None:
-                    try:
-                        f.close()
-                    except Exception:
-                        pass
-            return ExecResult(
-                ok=False,
-                output=f"Command timed out after {int(timeout * 1000)}ms",
-                returncode=-1,
-                timed_out=True,
-            )
-        out = out or ""
-        err = err or ""
-
-        if proc.returncode != 0:
-            msg = f"Command failed (exit code {proc.returncode})"
-            if out:
-                msg += f"\nStdout: {self._cap(out)}"
-            if err:
-                msg += f"\nStderr: {self._cap(err)}"
-            return ExecResult(ok=False, output=msg, returncode=proc.returncode)
-
-        output = out or "(no output)"
-        return ExecResult(ok=True, output=self._cap(output), returncode=0)
+        # 命令包装成 argv（shell=False）：bwrap ... /bin/sh -c "<command>"
+        # 超时/取消的进程组回收与输出截断复用 local.run_command（W3-T3）
+        return await run_command(
+            self._args() + ["/bin/sh", "-c", command],
+            shell=False, cwd=cwd, env=self._env,
+            timeout=timeout, max_output=self._max_output,
+        )
