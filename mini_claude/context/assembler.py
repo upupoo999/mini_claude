@@ -11,11 +11,14 @@
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Awaitable, Callable
 
 from mini_claude.config.run import RunConfig
 from mini_claude.core.messages import Message, SystemMessage
-from mini_claude.core.protocols import ContextSource
+from mini_claude.core.protocols import CompressEvent, CompressObserver, ContextSource
+
+logger = logging.getLogger(__name__)
 
 from .archiver import CompactArchiver
 from .compressor import compress, window_drop
@@ -52,11 +55,17 @@ class ContextAssembler:
         # 这个默认实例只服务"没接线的调用方"（旧测试 / 一次性组装）。
         self._default_state = CompressionState()
         self._active_state: CompressionState | None = None
+        # 压缩后观察者（W4-T6）：压缩刚发生时收集要重新注入的上下文
+        self._compress_observers: list = []
 
     # ── ContextSource 注入 ────────────────────────────────────
 
     def add_source(self, source: ContextSource) -> None:
         self._sources.append(source)
+
+    def add_compress_observer(self, observer: CompressObserver) -> None:
+        """注册压缩后挂点（`CompressObserver`）；返回项在下一轮注入一次。"""
+        self._compress_observers.append(observer)
 
     @property
     def archiver(self) -> CompactArchiver:
@@ -115,6 +124,11 @@ class ContextAssembler:
         # ① 先收集注入项：判定用量要把"本轮注入"算进去。
         #    各 source 都不看 history，提前收集不影响内容，还能复用到最后注入。
         items = await self._collect_sources(task, history)
+        # 上次压缩时观察者攒下的重注入项：本轮**一次性**用掉（读走即清空），
+        # 放最后 → 离对话最近，且不会被本轮 source 的内容盖住（W4-T6）。
+        if st.pending_injections:
+            items = items + list(st.pending_injections)
+            st.pending_injections = []
         injection_tokens = self._estimate_items(items)
 
         # ② 判定"模型将看到多少 token"：真实基线 + 增量估算（W4-T5）
@@ -207,13 +221,26 @@ class ContextAssembler:
         keep_recent: int,
         trigger: str,
     ) -> list[Message]:
-        """Layer 1/2：归档快照 → 窗口化 → 摘要（可选）→ 就地更新 canonical。"""
+        """Layer 1/2：归档快照 → 窗口化 → 摘要（可选）→ 就地更新 canonical。
+
+        原子性是相对于 canonical history 与压缩计数而言（W4-T6）：
+        写法固定为「先落盘 → 再 await 摘要 → 最后一步才改内存」。
+        因此摘要阶段的取消/异常都会在改动之前退出：历史与计数保持压缩前的样子，
+        只多留一份未使用的归档快照（它是压缩前的完整备份，留着无害且便于排查）。
+        **不要把 `history[:] = kept` 或计数重置提到 await 之前。**
+        """
         seq = self._archiver.latest_seq(self._namespace) + 1
         self._archiver.snapshot(self._namespace, history, trigger=trigger, seq=seq)
 
         kept, dropped = window_drop(history, keep_recent=keep_recent)
         if dropped and self._summarizer is not None:
-            summary = await self._summarizer(dropped)
+            try:
+                summary = await self._summarizer(dropped)
+            except Exception as e:
+                # 摘要失败/超时 → 跳过摘要（只归档 + 窗口化），Run 不中断（§7）。
+                # CancelledError 是 BaseException，不会被这里吞掉 —— 取消必须传播。
+                logger.warning("summarizer failed, compressing without summary: %s", e)
+                summary = ""
             if summary:
                 kept = self._inject_summary(kept, summary)
 
@@ -227,7 +254,33 @@ class ContextAssembler:
         st.last_compress_at = st.accumulated
         # 历史刚被裁短 → 旧基线的测量对象已不存在，下一次模型响应会重新建立
         st.invalidate_baseline()
+
+        # 压缩已提交，这时才通知观察者；它返回的注入项下一轮用一次（W4-T6）
+        await self._notify_compress(st, trigger, dropped=dropped, kept=kept)
         return kept
+
+    async def _notify_compress(
+        self, st: CompressionState, trigger: str, *, dropped: list, kept: list[Message]
+    ) -> None:
+        """串行通知压缩观察者；返回项存入 pending，抛错只告警（CompressObserver 契约）。"""
+        if not self._compress_observers:
+            return
+        _, kept_turns = split_turns(kept)
+        event = CompressEvent(
+            trigger=trigger,
+            dropped_turns=len(dropped),
+            kept_turns=len(kept_turns),
+        )
+        for obs in self._compress_observers:
+            try:
+                produced = await obs.after_compress(event)
+            except Exception as e:
+                logger.warning(
+                    "compress observer %s failed: %s", type(obs).__name__, e
+                )
+                continue
+            if produced:
+                st.pending_injections.extend(produced)
 
     @staticmethod
     def _inject_summary(msgs: list[Message], summary: str) -> list[Message]:

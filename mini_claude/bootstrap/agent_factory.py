@@ -45,8 +45,9 @@ def _build_assembler(
     run_config: RunConfig,
     model: ModelProvider | None = None,
     skill_library: SkillLibrary | None = None,
+    compress_observers: list | None = None,
 ) -> ContextAssembler:
-    """组装上下文：CLAUDE.md / memory / skill 源 + LLM 摘要器。"""
+    """组装上下文：CLAUDE.md / memory / skill 源 + LLM 摘要器 + 压缩后挂点。"""
     assembler = ContextAssembler(
         config=run_config,
         summarizer=LLMSummarizer(model) if model is not None else None,
@@ -55,6 +56,8 @@ def _build_assembler(
     assembler.add_source(MemorySource())              # 动态偏好（B：极简 memory）
     if skill_library is not None:
         assembler.add_source(SkillSource(skill_library))  # 技能列表常驻
+    for observer in compress_observers or ():
+        assembler.add_compress_observer(observer)     # 压缩后重注入（W6 的 todo 等）
     return assembler
 
 
@@ -74,6 +77,7 @@ def create_agent(
     checkpoint_root: str | None = None,  # 覆盖检查点存储根（测试用）；None → 默认 ~/.mini_claude/projects
     skills_dirs: list[Path] | None = None,  # 覆盖技能目录（测试用）；None → 项目+用户默认
     bash_env: ExecutionEnv | None = None,  # 执行后端（默认 LocalExecEnv；L2 注入 BwrapExecEnv）
+    compress_observers: list | None = None,  # 压缩后挂点（CompressObserver；W6 注册 todo）
 ) -> AgentLoop:
     # 模型
     model_provider = model or OpenAIModelProvider(config.model)
@@ -125,7 +129,9 @@ def create_agent(
         tool_names=config.tools,
         run_config=run_config,
         event_sink=event_sink,
-        assembler=_build_assembler(run_config, model_provider, skill_library),
+        assembler=_build_assembler(
+            run_config, model_provider, skill_library, compress_observers
+        ),
         # 会话级压缩状态：每会话一份（loop 在会话空闲时按需创建）
         state_factory=CompressionState,
         hooks=HookDispatcher(hooks),

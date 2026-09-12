@@ -63,6 +63,23 @@ class TestBootstrap(unittest.IsolatedAsyncioTestCase):
         loop = create_agent(config=config, run_config=RunConfig(), approval=AutoApproveHandler(), presenter=NullPresenter())
         self.assertIsInstance(loop._state_factory(), CompressionState)
 
+    def test_compress_observers_registered(self):
+        """composition root 把压缩观察者接到 assembler 上（W4-T6）。"""
+        class Obs:
+            async def after_compress(self, event):
+                return []
+
+        obs = Obs()
+        config = AgentConfig(
+            model=ModelConfig(name="gpt-4o", api_key="test-key"),
+            system_prompt="s", tools=["run_shell"],
+        )
+        loop = create_agent(
+            config=config, run_config=RunConfig(), approval=AutoApproveHandler(),
+            presenter=NullPresenter(), compress_observers=[obs],
+        )
+        self.assertIn(obs, loop._assembler._compress_observers)
+
     def test_provider_requires_api_key(self):
         """缺少 api_key 时明确报错，而不是让 SDK 回落读环境变量。"""
         import os

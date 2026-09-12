@@ -198,6 +198,30 @@ class ContextItem:
     text: str
 
 
+@dataclass(frozen=True)
+class CompressEvent:
+    """一次真实压缩（Layer 1/2 或手动 /compact）的事实。
+
+    Layer 0（预警区裁剪副本）不算：canonical 没变，不需要观察者补上下文。
+    """
+    trigger: str          # trigger / force / manual
+    dropped_turns: int    # 被压掉的轮数
+    kept_turns: int       # 保留的轮数
+
+
+class CompressObserver(Protocol):
+    """压缩后挂点契约：压缩刚发生时有机会**重新注入**上下文。
+
+    为什么需要：压缩会把旧轮次换成摘要，之前注入进 system 的内容
+    （比如 todo 快照）可能已经丢了。观察者在压缩后返回 `ContextItem`，
+    装配层把它们存进 `state.pending_injections`，**下一轮**注入一次后清空。
+
+    实现：W6 的 todo 快照；由 `ContextAssembler.add_compress_observer()` 注册。
+    规则：串行调用；抛错只告警，不影响 Run（压缩已经提交，不能因观察者回滚）。
+    """
+    async def after_compress(self, event: CompressEvent) -> list[ContextItem]: ...
+
+
 class ContextSource(Protocol):
     """上下文来源契约（选取策略）。
 

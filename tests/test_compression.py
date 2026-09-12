@@ -249,6 +249,140 @@ class TestAssemblerCompression(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(st.baseline_tokens)
 
 
+# ── 压缩原子性 + 观察者重注入（W4-T6）────────────────────────
+
+class _Recorder:
+    """记录 after_compress 调用，返回固定注入项。"""
+
+    def __init__(self, items=None, error: Exception | None = None):
+        self.events = []
+        self.items = items if items is not None else [ContextItem(kind="todo", text="TODO 快照")]
+        self.error = error
+
+    async def after_compress(self, event):
+        self.events.append(event)
+        if self.error is not None:
+            raise self.error
+        return list(self.items)
+
+
+class TestCompressObserver(unittest.IsolatedAsyncioTestCase):
+    def make(self, tmp, **kw) -> ContextAssembler:
+        return ContextAssembler(
+            config=cfg(**kw), archiver=CompactArchiver(paths=tmp_paths(tmp))
+        )
+
+    async def test_压缩后恰好调用一次(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp)
+        rec = _Recorder()
+        asm.add_compress_observer(rec)
+        msgs = make_turns(5)
+        st = CompressionState()
+
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(len(rec.events), 1)
+        ev = rec.events[0]
+        self.assertEqual(ev.trigger, "trigger")
+        self.assertEqual(ev.dropped_turns, 3)
+        self.assertEqual(ev.kept_turns, 2)
+        # 返回项进入 pending，等下一轮注入
+        self.assertEqual([i.kind for i in st.pending_injections], ["todo"])
+
+    async def test_pending_注入一次后清空(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp, compress_cooldown=0)
+        asm.add_compress_observer(_Recorder())
+        msgs = make_turns(5)
+        st = CompressionState()
+
+        await asm.assemble(msgs, state=st, revision=0)     # 压缩发生 → 攒下 pending
+        self.assertTrue(st.pending_injections)
+
+        out = await asm.assemble(msgs, state=st, revision=0)
+        self.assertTrue(any("TODO 快照" in (m.content or "") for m in out))
+        self.assertEqual(st.pending_injections, [], "用掉即清空（只注入一次）")
+
+        out2 = await asm.assemble(msgs, state=st, revision=0)
+        self.assertFalse(any("TODO 快照" in (m.content or "") for m in out2))
+
+    async def test_安全区不触发观察者(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp)
+        rec = _Recorder()
+        asm.add_compress_observer(rec)
+        await asm.assemble(make_turns(2), state=CompressionState(), revision=0)
+        self.assertEqual(rec.events, [])
+
+    async def test_手动compact也通知观察者(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp)
+        rec = _Recorder()
+        asm.add_compress_observer(rec)
+        st = CompressionState()
+
+        await asm.force_compress(make_turns(8), state=st)
+        self.assertEqual([e.trigger for e in rec.events], ["manual"])
+        self.assertTrue(st.pending_injections)
+
+    async def test_观察者抛错不中断压缩(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp)
+        asm.add_compress_observer(_Recorder(error=RuntimeError("boom")))
+        asm.add_compress_observer(_Recorder(items=[ContextItem(kind="later", text="后一个仍生效")]))
+        msgs = make_turns(5)
+        st = CompressionState()
+
+        out = await asm.assemble(msgs, state=st, revision=0)   # 不应抛错
+        self.assertEqual(len(msgs), 1 + 2 * 2, "压缩照常提交")
+        self.assertEqual(len(asm.archiver.list_archives("session")), 1)
+        self.assertEqual([i.kind for i in st.pending_injections], ["later"])
+
+    async def test_摘要失败仍完成压缩(self):
+        tmp = tempfile.mkdtemp()
+
+        async def broken(dropped):
+            raise RuntimeError("summary api down")
+
+        asm = ContextAssembler(
+            config=cfg(), archiver=CompactArchiver(paths=tmp_paths(tmp)), summarizer=broken
+        )
+        msgs = make_turns(5)
+        st = CompressionState()
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(len(asm.archiver.list_archives("session")), 1)
+        self.assertEqual(len(msgs), 1 + 2 * 2, "照常窗口化")
+
+    async def test_取消摘要不改历史与计数(self):
+        """原子性：await 摘要时被取消 → canonical 与计数保持压缩前。"""
+        tmp = tempfile.mkdtemp()
+        entered = asyncio.Event()
+
+        async def slow(dropped):
+            entered.set()
+            await asyncio.sleep(10)
+            return "SUMMARY"
+
+        asm = ContextAssembler(
+            config=cfg(), archiver=CompactArchiver(paths=tmp_paths(tmp)), summarizer=slow
+        )
+        msgs = make_turns(5)
+        st = CompressionState()
+        before = list(msgs)
+
+        task = asyncio.create_task(asm.assemble(msgs, state=st, revision=0))
+        await entered.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(msgs, before, "canonical 未改")
+        self.assertLess(st.last_compress_at, 0, "压缩计数未提交")
+        self.assertIsNone(st.baseline_tokens)
+        # 归档是压缩前落盘的完整备份：取消后留下它属于既定行为（便于排查）
+        self.assertEqual(len(asm.archiver.list_archives("session")), 1)
+
+
 # ── 混合判定：真实 usage + 增量估算（W4-T5）──────────────────
 
 class _FixedSource:
