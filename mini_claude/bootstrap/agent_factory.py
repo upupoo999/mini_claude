@@ -14,6 +14,7 @@ from mini_claude.context.assembler import ContextAssembler
 from mini_claude.context.skill_source import SkillSource
 from mini_claude.context.claude_md import ClaudeMdSource
 from mini_claude.context.memory import MemorySource, append_memory
+from mini_claude.context.state import CompressionState
 from mini_claude.context.summarizer import LLMSummarizer
 from mini_claude.core.protocols import ApprovalHandler, Delta, ModelProvider
 from mini_claude.models.openai import OpenAIModelProvider
@@ -125,6 +126,8 @@ def create_agent(
         run_config=run_config,
         event_sink=event_sink,
         assembler=_build_assembler(run_config, model_provider, skill_library),
+        # 会话级压缩状态：每会话一份（loop 在会话空闲时按需创建）
+        state_factory=CompressionState,
         hooks=HookDispatcher(hooks),
         delta_sink=delta_sink,
     )

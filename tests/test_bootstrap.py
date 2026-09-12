@@ -52,6 +52,17 @@ class TestBootstrap(unittest.IsolatedAsyncioTestCase):
         names = {t.name for t in loop._registry.list_enabled(config.tools)}
         self.assertEqual(names, {"run_shell"})
 
+    def test_state_factory_injected(self):
+        """composition root 必须注入压缩状态工厂（loop 只认不透明对象）。"""
+        from mini_claude.context.state import CompressionState
+
+        config = AgentConfig(
+            model=ModelConfig(name="gpt-4o", api_key="test-key"),
+            system_prompt="s", tools=["run_shell"],
+        )
+        loop = create_agent(config=config, run_config=RunConfig(), approval=AutoApproveHandler(), presenter=NullPresenter())
+        self.assertIsInstance(loop._state_factory(), CompressionState)
+
     def test_provider_requires_api_key(self):
         """缺少 api_key 时明确报错，而不是让 SDK 回落读环境变量。"""
         import os

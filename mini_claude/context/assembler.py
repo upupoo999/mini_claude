@@ -19,6 +19,7 @@ from mini_claude.core.protocols import ContextSource
 
 from .archiver import CompactArchiver
 from .compressor import compress, window_drop
+from .state import CompressionState
 from .token_estimator import TokenEstimator
 from .turns import split_turns
 
@@ -47,10 +48,10 @@ class ContextAssembler:
         self._summarizer = summarizer
         self._namespace = namespace
 
-        # 轮次状态（会话级：活跃基线 + 累计 + 冷却）
-        self._turn_base = 0
-        self._accumulated = 0
-        self._last_compress_at = -10**9
+        # 压缩状态：正常情况下由 loop 按会话注入（state=...）；
+        # 这个默认实例只服务"没接线的调用方"（旧测试 / 一次性组装）。
+        self._default_state = CompressionState()
+        self._active_state: CompressionState | None = None
 
     # ── ContextSource 注入 ────────────────────────────────────
 
@@ -65,6 +66,11 @@ class ContextAssembler:
     def namespace(self) -> str:
         return self._namespace
 
+    @property
+    def state(self) -> CompressionState:
+        """当前生效的压缩状态（注入的会话级状态，或内部默认）。"""
+        return self._active_state or self._default_state
+
     def set_namespace(self, name: str) -> None:
         """切换归档命名空间（= 会话 id）。
 
@@ -75,23 +81,39 @@ class ContextAssembler:
             self._namespace = name
 
     async def force_compress(
-        self, history: list[Message], keep_recent: int | None = None
+        self,
+        history: list[Message],
+        keep_recent: int | None = None,
+        *,
+        state: CompressionState | None = None,
     ) -> list[Message]:
         """手动 /compact：走同一分级压缩，但保留更少轮（keep_recent_manual）+ 重置累计。"""
         keep = keep_recent or self._config.keep_recent_manual
-        return await self._do_compress(history, keep_recent=keep, trigger="manual")
+        st = self._resolve_state(state)
+        return await self._do_compress(history, st, keep_recent=keep, trigger="manual")
 
     def reset_state(self) -> None:
-        """重置压缩计数（新会话 / restore 后调用）。"""
-        self._turn_base = 0
-        self._accumulated = 0
-        self._last_compress_at = -10**9
+        """重置压缩状态（保留给旧调用方；正常情况下由 revision 机制自动处理）。"""
+        self.state.reset_for_history_change()
 
     # ── 主入口 ────────────────────────────────────────────────
 
-    async def assemble(self, history: list[Message], task: str = "") -> list[Message]:
+    async def assemble(
+        self,
+        history: list[Message],
+        task: str = "",
+        *,
+        state: CompressionState | None = None,
+        revision: int | None = None,
+    ) -> list[Message]:
+        st = self._resolve_state(state)
+        # 历史被整体替换（/restore、ESC 中断回退）→ 计数与 usage 基线都失效。
+        # 由 revision 自动发现，调用方不需要记得调 reset_state()（W4-T4）。
+        if revision is not None:
+            st.sync_revision(revision)
+
         # ① 分级压缩（可能就地更新 canonical history；摘要 await）
-        msgs = await self._maybe_compress(history)
+        msgs = await self._maybe_compress(history, st)
 
         # ② 注入 ContextSource（CLAUDE.md / memory）
         if self._sources:
@@ -102,27 +124,34 @@ class ContextAssembler:
                 msgs = self._inject(msgs, items)
         return msgs
 
+    def _resolve_state(self, state: CompressionState | None) -> CompressionState:
+        st = state or self._default_state
+        self._active_state = st
+        return st
+
     # ── 分级压缩 ──────────────────────────────────────────────
 
-    async def _maybe_compress(self, history: list[Message]) -> list[Message]:
+    async def _maybe_compress(
+        self, history: list[Message], st: CompressionState
+    ) -> list[Message]:
         system, turns = split_turns(history)
         active = len(turns)
         # 累计轮次更新（活跃轮数变化量；历史被替换/回滚时基线跟随）
-        if active > self._turn_base:
-            self._accumulated += active - self._turn_base
-        self._turn_base = active
+        if active > st.turn_base:
+            st.accumulated += active - st.turn_base
+        st.turn_base = active
 
         est = self._estimator.estimate_messages(history)
         ratio = est / self._max_window if self._max_window else 0
 
         cfg = self._config
-        cooldown_ok = (self._accumulated - self._last_compress_at) >= cfg.compress_cooldown
+        cooldown_ok = (st.accumulated - st.last_compress_at) >= cfg.compress_cooldown
 
-        if ratio > cfg.compress_force_threshold or self._accumulated >= cfg.compress_force_turns:
-            return await self._do_compress(history, keep_recent=cfg.keep_recent_force,
+        if ratio > cfg.compress_force_threshold or st.accumulated >= cfg.compress_force_turns:
+            return await self._do_compress(history, st, keep_recent=cfg.keep_recent_force,
                                            trigger="force")
         if cooldown_ok and (ratio >= self._threshold or active >= cfg.compress_turns):
-            return await self._do_compress(history, keep_recent=cfg.keep_recent_turns,
+            return await self._do_compress(history, st, keep_recent=cfg.keep_recent_turns,
                                            trigger="trigger")
         if ratio >= cfg.compress_warn_ratio:
             # 预警区：Layer 0 裁剪（只改副本，canonical 不动）
@@ -130,7 +159,12 @@ class ContextAssembler:
         return history
 
     async def _do_compress(
-        self, history: list[Message], *, keep_recent: int, trigger: str
+        self,
+        history: list[Message],
+        st: CompressionState,
+        *,
+        keep_recent: int,
+        trigger: str,
     ) -> list[Message]:
         """Layer 1/2：归档快照 → 窗口化 → 摘要（可选）→ 就地更新 canonical。"""
         seq = self._archiver.latest_seq(self._namespace) + 1
@@ -147,9 +181,11 @@ class ContextAssembler:
 
         # 重置状态：累计 = 保留轮数，冷却基线
         _, turns = split_turns(kept)
-        self._turn_base = len(turns)
-        self._accumulated = len(turns)
-        self._last_compress_at = self._accumulated
+        st.turn_base = len(turns)
+        st.accumulated = len(turns)
+        st.last_compress_at = st.accumulated
+        # 历史刚被裁短 → 旧基线的测量对象已不存在，下一次模型响应会重新建立
+        st.invalidate_baseline()
         return kept
 
     @staticmethod

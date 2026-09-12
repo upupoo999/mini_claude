@@ -174,7 +174,7 @@ class TestAssemblerCompression(unittest.IsolatedAsyncioTestCase):
         # 返回 = canonical（注入无 source）
         self.assertEqual(len(out), len(msgs))
         # 状态重置：累计 = 保留轮数
-        self.assertEqual(asm._accumulated, 2)
+        self.assertEqual(asm.state.accumulated, 2)
 
     async def test_force_after_accumulated_turns(self):
         tmp = tempfile.mkdtemp()
@@ -188,7 +188,7 @@ class TestAssemblerCompression(unittest.IsolatedAsyncioTestCase):
         archives = asm.archiver.list_archives("session")
         self.assertEqual(len(archives), 2)          # 两次归档
         self.assertEqual(archives[1]["trigger"], "force")
-        self.assertEqual(asm._accumulated, 1)       # force keep_recent_force=1 重置
+        self.assertEqual(asm.state.accumulated, 1)   # force keep_recent_force=1 重置
 
     async def test_summarizer_injected(self):
         tmp = tempfile.mkdtemp()
@@ -223,19 +223,28 @@ class TestAssemblerCompression(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(asm.archiver.list_archives("session")), 1)   # 仍是 1 份
 
     async def test_restore_flow(self):
-        """/restore：加载归档 → session.replace → reset_state。"""
+        """/restore：session.replace 换历史 → revision 变化 → 计数与基线自动失效。
+
+        W4-T4 起不再依赖调用方记得 `reset_state()`：assemble 每次带 revision，
+        发现版本变了就自己重置（所以 /restore 里的手动 reset 可以删掉）。
+        """
         from mini_claude.session.manager import SessionManager
         tmp = tempfile.mkdtemp()
         asm = self.make(tmp)
-        msgs = make_turns(5)
-        await asm.assemble(msgs)
-        # 模拟 /restore 1
-        restored = asm.archiver.load_archive(asm.namespace, 1)
         session = SessionManager("")
+        session.restore(make_turns(5))
+        st = asm.state
+        session.state = st
+        await asm.assemble(session.history, state=st, revision=session.revision)
+        self.assertGreater(st.accumulated, 0)
+
+        # 模拟 /restore 1：换回归档里的历史（整体替换 → revision +1）
+        restored = asm.archiver.load_archive(asm.namespace, 1)
         session.replace(restored)
-        asm.reset_state()
         self.assertEqual(len(session.history), len(make_turns(5)))
-        self.assertEqual(asm._accumulated, 0)
+        self.assertTrue(st.sync_revision(session.revision))
+        self.assertEqual(st.accumulated, 0)
+        self.assertIsNone(st.baseline_tokens)
 
 
 if __name__ == "__main__":

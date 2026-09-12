@@ -47,8 +47,14 @@ LOOP_FORBIDDEN = {"context", "session", "tools", "transport", "observability",
 # ── 工具函数 ────────────────────────────────────────────────────
 
 def _declared_members(proto: type) -> set[str]:
-    """协议类里声明的成员名（过滤掉 typing.Protocol 的机制属性）。"""
-    return {name for name in vars(proto) if not name.startswith("_")}
+    """协议类里声明的成员名：方法 + 数据成员（注解），过滤 Protocol 机制属性。
+
+    数据成员（如 SessionView.session_id）只在 `__annotations__` 里，
+    不查注解就会「协议声明了但实现漏了也测不出来」。
+    """
+    names = {name for name in vars(proto) if not name.startswith("_")}
+    names |= {name for name in getattr(proto, "__annotations__", {}) if not name.startswith("_")}
+    return names
 
 
 def _imports_of(path: Path) -> list[str]:
@@ -88,10 +94,13 @@ def _make_tool(name: str = "read_file") -> BuiltinTool:
 # ── 替身（都不继承任何基类，纯结构化满足协议）──────────────────
 
 class _FakeSession:
-    """最小 SessionView 替身：只实现协议里的 4 个成员。"""
+    """最小 SessionView 替身：只实现协议声明的成员。"""
 
     def __init__(self, system_prompt: str = ""):
         self.system_prompt = system_prompt
+        self.session_id = "fake"
+        self.state = None
+        self.revision = 0
         self._history = [SystemMessage(content=system_prompt)] if system_prompt else []
 
     @property
@@ -139,7 +148,7 @@ class _RecordingProvider:
     def __init__(self):
         self.calls: list[tuple[int, str]] = []
 
-    async def assemble(self, history, task: str = ""):
+    async def assemble(self, history, task: str = "", *, state=None, revision=None):
         self.calls.append((len(history), task))
         return list(history)
 
@@ -147,16 +156,19 @@ class _RecordingProvider:
 # ── 1. 协议 ↔ 实现 ──────────────────────────────────────────────
 
 class TestProtocolsMatchImplementations(unittest.TestCase):
+    # (协议, 实现, 零参工厂)：数据成员（session_id 等）是实例属性，
+    # 必须在实例上查，不能只查类。
     PAIRS = [
-        (protocols.ContextProvider, ContextAssembler),
-        (protocols.SessionView, SessionManager),
-        (protocols.ToolRunner, ToolExecutor),
-        (protocols.ToolCatalog, ToolRegistry),
+        (protocols.ContextProvider, ContextAssembler, ContextAssembler),
+        (protocols.SessionView, SessionManager, SessionManager),
+        (protocols.ToolRunner, ToolExecutor, lambda: ToolExecutor(ToolRegistry())),
+        (protocols.ToolCatalog, ToolRegistry, ToolRegistry),
     ]
 
     def test_实现类覆盖协议的全部成员(self):
-        for proto, impl in self.PAIRS:
-            missing = sorted(n for n in _declared_members(proto) if not hasattr(impl, n))
+        for proto, impl, factory in self.PAIRS:
+            instance = factory()
+            missing = sorted(n for n in _declared_members(proto) if not hasattr(instance, n))
             self.assertEqual(
                 [], missing,
                 f"{impl.__name__} 不满足 {proto.__name__}：缺少 {missing}",
@@ -164,18 +176,23 @@ class TestProtocolsMatchImplementations(unittest.TestCase):
 
     def test_这些类型仍然是_Protocol(self):
         """防止有人把协议退化成抽象基类（那就又要继承，方向就反了）。"""
-        for proto, _ in self.PAIRS:
+        for proto, _, _ in self.PAIRS:
             self.assertTrue(getattr(proto, "_is_protocol", False), proto.__name__)
 
     def test_替身只要满足协议就能被_loop_接受(self):
         """不继承任何基类、只是「长得像」——这正是协议与 ABC 的区别。"""
-        fake_members = set(dir(_FakeSession))
+        fake_members = set(dir(_FakeSession()))
         self.assertLessEqual(_declared_members(protocols.SessionView), fake_members)
 
-    def test_协议方法集不含多余成员(self):
-        """SessionView 只应有 loop 真正调用的 4 个成员（防止协议越扩越宽）。"""
+    def test_协议成员集不含多余成员(self):
+        """SessionView 只应有 loop 真正使用的成员（防止协议越扩越宽）。
+
+        W4-T4 起新增 session_id / state / revision：loop 确实要读写
+        （归档命名空间、会话级压缩状态、历史版本）。
+        """
         self.assertEqual(
-            {"history", "add_user", "add_assistant", "add_tool"},
+            {"session_id", "state", "revision",
+             "history", "add_user", "add_assistant", "add_tool"},
             _declared_members(protocols.SessionView),
         )
 

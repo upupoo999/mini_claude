@@ -187,7 +187,9 @@ async def handle_repl_command(loop, session, line: str) -> bool:
             _console.print(f"[red]archive {seq} not found (see /history)[/red]")
             return True
         session.replace(msgs)
-        asm.reset_state()
+        # 历史被整体替换：压缩状态由 revision 机制自动重置（W4-T4），
+        # 但落盘的 usage 基线要显式丢掉，否则下次 /resume 会拿旧测量点当基线。
+        session.meta.pop("last_usage", None)
         _console.print(f"[green]restored to archive {seq} ({len(msgs)} messages)[/green]")
         return True
     if line == "/mcp" or line.startswith("/mcp "):
@@ -347,7 +349,7 @@ def _cmd_resume(line: str, system_prompt: str):
         reason = "文件不存在" if data is None else _load_failure_reason(data.status)
         _console.print(f"[red]session '{sid}' 无法加载：{reason}[/red]")
         return None
-    new_session = SessionManager("", session_id=sid)
+    new_session = SessionManager("", session_id=sid, meta=data.meta)
     new_session.restore(data.messages)
     if new_session.history and isinstance(new_session.history[0], SystemMessage):
         new_session.history[0] = SystemMessage(content=system_prompt)
@@ -583,7 +585,7 @@ async def run_repl(
                 _console.print("[dim]no saved sessions, starting fresh.[/dim]")
         data = load_session_data(session_id, str(Path.cwd())) if session_id else None
         if data is not None and data.ok:
-            session = SessionManager("", session_id=session_id)
+            session = SessionManager("", session_id=session_id, meta=data.meta)
             session.restore(data.messages)
             if session.history and isinstance(session.history[0], SystemMessage):
                 session.history[0] = SystemMessage(content=system_prompt)
@@ -702,6 +704,7 @@ async def run_repl(
             _console.print("\n[dim]⏹ 已中断（回退到输入前状态）[/dim]")
             if session is not None and prev_history is not None:
                 session.replace(prev_history)
+                session.meta.pop("last_usage", None)
             continue
         except RunAborted as e:
             # 保护性中止（轮数/ token 预算、运行级超时）：不是错误，回提示符。
@@ -711,7 +714,9 @@ async def run_repl(
             if watcher is not None:
                 watcher.stop()
         session = loop.session  # 下一轮接着用
-        save_session(session_id, session.history, cwd=str(Path.cwd()))
+        save_session(
+            session_id, session.history, cwd=str(Path.cwd()), metadata=session.meta
+        )
         if show_trace:
             _console.print(f"[dim]trace: {run.run_id}[/dim]")
         # plan 模式 run 结束后固定显示操作指引（不依赖模型输出）

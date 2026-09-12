@@ -240,7 +240,14 @@ class ContextProvider(Protocol):
 
     实现：`context/assembler.ContextAssembler`；由 bootstrap 注入。
     """
-    async def assemble(self, history: list[Message], task: str = "") -> list[Message]: ...
+    async def assemble(
+        self,
+        history: list[Message],
+        task: str = "",
+        *,
+        state: Any | None = None,      # 会话级压缩状态（由 loop 传入；None → 用内部默认）
+        revision: int | None = None,   # 历史版本（整体替换会 +1 → 状态需重置）
+    ) -> list[Message]: ...
 
 
 class SessionView(Protocol):
@@ -250,6 +257,9 @@ class SessionView(Protocol):
     由 entrypoints 使用，不属于本协议。
     实现：`session/manager.SessionManager`。
     """
+    session_id: str            # 会话标识（归档命名空间；W4-T1）
+    state: Any | None          # 会话级不透明状态（压缩状态；W4-T4）
+    revision: int              # 历史版本：restore / replace / rollback 各 +1
     @property
     def history(self) -> list[Message]: ...
     def add_user(self, content: str) -> None: ...
@@ -296,4 +306,3 @@ class HookToolDecision:
     action: Literal["allow", "deny"]
     reason: str | None = None
     updated_args: dict[str, Any] | None = None
-

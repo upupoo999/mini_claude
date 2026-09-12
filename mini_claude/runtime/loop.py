@@ -65,6 +65,7 @@ class AgentLoop:
         event_sink: Callable[[Event], None] | None = None,
         delta_sink: Callable[[Delta], None] | None = None,
         assembler: ContextProvider | None = None,
+        state_factory: Callable[[], object] | None = None,
     ):
         self._model = model
         self._registry = registry
@@ -80,6 +81,9 @@ class AgentLoop:
         self._run_config = run_config
         self._hooks = hooks or HookDispatcher()
         self._assembler = assembler
+        # 会话级状态工厂（本环节是 CompressionState）。runtime 不 import context，
+        # 只把它当不透明对象使用 —— 具体类型由 bootstrap 注入（W4-T4）。
+        self._state_factory = state_factory
         self._event_sink = event_sink
         self._delta_sink = delta_sink
         self.session: SessionView | None = None  # 最近一次运行的会话（测试/观察用）
@@ -139,6 +143,9 @@ class AgentLoop:
         session_id = getattr(session, "session_id", "")
         if set_namespace is not None and session_id:
             set_namespace(session_id)
+        # 会话级压缩状态：一个会话一份，挂在 session 上（不是 loop / assembler）。
+        # /resume 换会话、新会话各拿各的，进程内计数不会串（W4-T4）。
+        self._bind_session_state(session)
 
         state = RunState(run)
         state.mark_running()
@@ -183,6 +190,47 @@ class AgentLoop:
         self._emit(RunCompleted(run_id=run.run_id, status=RunStatus.COMPLETED))
         await self._hooks.on_run_end(run, RunStatus.COMPLETED)
         return final
+
+    # ── 会话级压缩状态（W4-T4）──────────────────────────────
+
+    def _bind_session_state(self, session: SessionView) -> None:
+        """确保会话有压缩状态；没有就建一个，并从落盘元数据恢复 usage 基线。
+
+        - 状态挂在 session 上：`/resume` 换会话即换状态，不共用
+        - 只在"会话还没有状态"时建：`/resume` 后 loop 每轮都会走这里，
+          不能把上一轮累积的计数重置掉
+        """
+        if getattr(session, "state", None) is not None:
+            return
+        if self._state_factory is None:
+            return
+        cstate = self._state_factory()
+        session.state = cstate
+        last = (getattr(session, "meta", None) or {}).get("last_usage")
+        if not isinstance(last, dict):
+            return
+        tokens, mark = last.get("prompt_tokens"), last.get("mark")
+        adopt = getattr(cstate, "adopt_usage", None)
+        if adopt is None or not tokens or mark is None:
+            return
+        mark = int(mark)
+        # 测量点超出当前历史 → 基线对应的那段历史已被回退/裁剪，不可用
+        if mark > len(session.history):
+            return
+        adopt(int(tokens), mark=mark, revision=getattr(session, "revision", 0))
+
+    def _note_usage(self, session: SessionView, usage, mark: int | None) -> None:
+        """记录一次真实 usage：写进会话状态，并落盘到 meta（供下次 /resume）。"""
+        cstate = getattr(session, "state", None)
+        if cstate is None or usage is None or mark is None:
+            return
+        revision = getattr(session, "revision", 0)
+        note = getattr(cstate, "note_usage", None)
+        if note is not None:
+            note(usage.prompt_tokens, mark=mark, revision=revision)
+        meta = getattr(session, "meta", None)
+        if isinstance(meta, dict):
+            meta["last_usage"] = {"prompt_tokens": usage.prompt_tokens, "mark": mark}
 
     # ── 中止收尾（所有中止路径共用）──────────────────────────
 
@@ -238,10 +286,17 @@ class AgentLoop:
             # ── 模型回合 ──
             # 上下文组装：注入（ContextSource）+ 超限压缩安全阀（非破坏性）
             send_messages = (
-                await self._assembler.assemble(session.history, task)
+                await self._assembler.assemble(
+                    session.history, task,
+                    state=getattr(session, "state", None),
+                    revision=getattr(session, "revision", None),
+                )
                 if self._assembler is not None
                 else session.history
             )
+            # usage 测量点：压缩（可能刚裁短历史）之后的长度。
+            # 这次模型返回的 prompt_tokens 对应的就是此刻的历史。
+            usage_mark = getattr(session, "append_count", None)
             await self._hooks.before_model_call(send_messages, tools)
             self._emit(ModelCallStarted(run_id=run.run_id))
             # L2 真流式：有 delta_sink 走 stream（增量旁路给 UI），否则一次性 complete
@@ -254,6 +309,9 @@ class AgentLoop:
             prompt_tokens = resp.usage.prompt_tokens if resp.usage else 0
             completion_tokens = resp.usage.completion_tokens if resp.usage else 0
             state.record_tokens(prompt_tokens, completion_tokens)
+            # 真实 usage 回填会话状态 + 落盘元数据：下一次组装用"真实值 + 增量估算"
+            # 判断压缩；/resume 时从 meta 恢复基线（W4-T4/T5）。
+            self._note_usage(session, resp.usage, usage_mark)
             budget.record_usage(resp.usage)
             self._emit(ModelCallCompleted(
                 run_id=run.run_id,

@@ -44,7 +44,7 @@ class _RecordingAssembler:
     def set_namespace(self, name: str) -> None:
         self.namespaces.append(name)
 
-    async def assemble(self, history, task=""):
+    async def assemble(self, history, task="", *, state=None, revision=None):
         return list(history)
 
 
