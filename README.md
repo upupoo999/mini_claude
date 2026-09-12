@@ -54,26 +54,26 @@ models / tools / context / session / observability
 cd mini-claude
 pip install -e .
 
-# 配置模型（OpenAI 兼容，如 DeepSeek）——写在 ~/.mini_claude/config.json
-mkdir -p ~/.mini_claude && cat > ~/.mini_claude/config.json <<'JSON'
-{
-  "model": {
-    "name": "deepseek-chat",
-    "api_key": "sk-xxx",
-    "base_url": "https://api.deepseek.com/v1",
-    "temperature": 0.2
-  }
-}
-JSON
-# name / api_key 必填；base_url 可选；其余参数（temperature / top_p / ...）原样透传给 API
+# 配置模型（TOML）——~/.mini_claude/config.toml
+mini-claude config --edit            # 没有文件就按模板创建（0600）并用 $EDITOR 打开
+# 或手工创建，内容形如：
+#   model = "deepseek-chat"
+#   model_provider = "deepseek"
+#   [model_providers.deepseek]
+#   base_url = "https://api.deepseek.com/v1"
+#   api_key = "sk-xxx"               # 必填（敏感）
+#   temperature = 0.2                # provider 段其余键原样透传给请求
+#   [agent]                          # 权限模式 / 轮数 / 超时 / 工具清单 / 系统提示
+#   [context]                        # 上下文窗口 / 阈值 / 保留轮数
 
 # 运行
 mini-claude                          # 进入 REPL
 mini-claude "修复 xxx 的 bug"        # 一次性任务
 ```
 
-> 模型配置**只来自配置文件**，不读环境变量；`-m/--model`、`--api-base` 已移除。
-> W6 起提供 `mini-claude config` 交互式入口；在此之前手工创建上面的文件即可。
+> 配置**只来自 `~/.mini_claude/config.toml`**（结构对齐 Codex），不读环境变量；
+> `-m/--model`、`--api-base` 已移除。改完重启生效。
+> `mini-claude config` 打印路径（文件缺失时连模板一起打印）；`--edit` 用 `$EDITOR` 打开。
 
 ## 🖥️ CLI 参数
 
@@ -84,7 +84,9 @@ mini-claude "修复 xxx 的 bug"        # 一次性任务
 | `--accept-edits` | 自动接受文件编辑 |
 | `--dont-ask` | 自动拒绝确认（CI） |
 | `--resume [ID]` | 恢复会话（无 ID = 最近一个） |
-| `--max-turns N` | 一次性任务的最大轮次（REPL 每轮默认 50） |
+| `--max-turns N` | 一次性任务的最大轮次（缺省用 `[agent].max_turns`，默认 50；REPL 只看配置） |
+| `--timeout SECONDS` | 单次运行墙钟上限（0 = 不限；缺省用 `[agent].timeout_s`） |
+| `config [--edit]` | 打印配置路径；`--edit` 创建模板并用 `$EDITOR` 打开 |
 | `--record` | 记录轨迹 JSONL（benchmark/eval 用） |
 | `--trace [RUN_ID]` | 渲染轨迹（无 ID 列出最近 10 条） |
 | `--sandbox bwrap` | run_shell 走 bwrap 硬沙盒（缺失自动回退） |

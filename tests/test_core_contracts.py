@@ -113,6 +113,126 @@ class TestCliConfigWiring(unittest.TestCase):
         self.assertIn("配置缺失啦", str(printed.call_args))
 
 
+class TestCliConfigSubcommand(unittest.TestCase):
+    """`mini-claude config [--edit]`（W4-T9 / 结清 B12）。
+
+    之前 HELP 与报错都宣传这个命令，但它会把 "config" 当成一次性 prompt 发给模型。
+    """
+
+    def _cli(self, argv, **patches):
+        from mini_claude.entrypoints import cli
+
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.object(cli.Console, "print"), \
+             mock.patch.object(cli, "create_agent") as create_agent:
+            for name, value in patches.items():
+                patcher = mock.patch.object(cli, name, **value)
+                patcher.start()
+                self.addCleanup(patcher.stop)
+            with self.assertRaises(SystemExit) as ctx:
+                cli.run_cli()
+        return ctx.exception.code, create_agent
+
+    def test_config_不走一次性任务(self):
+        code, create_agent = self._cli(
+            ["mini-claude", "config"], run_config_command={"return_value": 0}
+        )
+        self.assertEqual(code, 0)
+        create_agent.assert_not_called()      # 没有启动 agent
+
+    def test_config_多余参数报用法(self):
+        code, _ = self._cli(["mini-claude", "config", "extra"])
+        self.assertEqual(code, 2)
+
+    def test_edit_不带_config_报用法(self):
+        code, _ = self._cli(["mini-claude", "--edit", "hi"])
+        self.assertEqual(code, 2)
+
+    def test_trace_仍然优先于_config_判断(self):
+        """`--trace` 是只读渲染，不该被 config 分支抢走。"""
+        from mini_claude.entrypoints import cli
+
+        with mock.patch.object(sys, "argv", ["mini-claude", "--trace", "abc"]), \
+             mock.patch.object(cli.Console, "print"), \
+             mock.patch.object(cli, "JsonlRecorder") as recorder:
+            recorder.return_value.path_for.return_value = Path("/nonexistent-run.jsonl")
+            with self.assertRaises(SystemExit) as ctx:
+                cli.run_cli()
+        self.assertEqual(ctx.exception.code, 1)
+
+
+class TestConfigCommandBehavior(unittest.TestCase):
+    """`run_config_command` 的三种分支（路径 / 创建 / 编辑器）。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="mini-claude-confcmd-"))
+        self.paths = StoragePaths(root=self.tmp / "home")
+        self.out = mock.Mock()
+
+    def _run(self, **kw):
+        from mini_claude.entrypoints.cli import run_config_command
+        return run_config_command(paths=self.paths, console=self.out, **kw)
+
+    def _printed(self) -> str:
+        return "\n".join(str(c[0][0]) for c in self.out.print.call_args_list)
+
+    def test_打印路径(self):
+        self.assertEqual(self._run(), 0)
+        self.assertIn(str(self.paths.config_file()), self._printed())
+
+    def test_文件缺失时连模板一起打印(self):
+        self.assertEqual(self._run(), 0)
+        printed = self._printed()
+        self.assertIn("[model_providers.", printed)
+        self.assertFalse(self.paths.config_file().is_file(), "不带 --edit 不创建文件")
+
+    def test_已存在则不打模板(self):
+        p = self.paths.config_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('model = "m"\n', encoding="utf-8")
+        self.assertEqual(self._run(), 0)
+        self.assertNotIn("[model_providers.", self._printed())
+
+    def test_edit_创建模板并打开编辑器(self):
+        with mock.patch("subprocess.call", return_value=0) as call:
+            self.assertEqual(self._run(edit=True, editor="nano"), 0)
+        path = self.paths.config_file()
+        self.assertTrue(path.is_file())
+        import stat
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(call.call_args[0][0], ["nano", str(path)])
+
+    def test_edit_不覆盖已有配置(self):
+        p = self.paths.config_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('model = "keepme"\n', encoding="utf-8")
+        with mock.patch("subprocess.call", return_value=0):
+            self.assertEqual(self._run(edit=True, editor="nano"), 0)
+        self.assertEqual(p.read_text(encoding="utf-8"), 'model = "keepme"\n')
+
+    def test_无_EDITOR_时打印路径且退出码为0(self):
+        with mock.patch("subprocess.call") as call:
+            code = self._run(edit=True, editor="")
+        self.assertEqual(code, 0)               # 不是错误
+        self.assertIn("$EDITOR", self._printed())
+        self.assertIn(str(self.paths.config_file()), self._printed())
+        call.assert_not_called()
+
+    def test_编辑器启动失败也不报错退出(self):
+        with mock.patch("subprocess.call", side_effect=OSError("not found")):
+            code = self._run(edit=True, editor="nope")
+        self.assertEqual(code, 0)
+        self.assertIn("无法启动编辑器", self._printed())
+
+    def test_编辑器命令带参数(self):
+        with mock.patch("subprocess.call", return_value=0) as call:
+            self.assertEqual(self._run(edit=True, editor="code --wait"), 0)
+        self.assertEqual(
+            call.call_args[0][0],
+            ["code", "--wait", str(self.paths.config_file())],
+        )
+
+
 class TestCliRunAborted(unittest.TestCase):
     """一次性模式下保护性中止（预算/超时）不是崩溃：不要甩 "Error:"，退出码 1。"""
 

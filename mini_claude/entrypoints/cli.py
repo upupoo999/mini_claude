@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import argparse
+import os
+import shlex
+import subprocess
 import asyncio
 import sys
 import time
@@ -24,9 +27,9 @@ from mini_claude.config.agent import AgentConfig
 from mini_claude.config.loader import ConfigError, load_app_config, migration_hint
 from mini_claude.config.migrate import migrate_legacy_root
 from mini_claude.runtime.loop import RunAborted
-from mini_claude.config.paths import StoragePaths
+from mini_claude.config.paths import StoragePaths, write_private
 from mini_claude.config.run import RunConfig
-from mini_claude.config.specs import AppConfig, ContextSpec
+from mini_claude.config.specs import AppConfig, render_config_template
 from mini_claude.core.run import Run
 from mini_claude.transport.approval import AutoApproveHandler, CLIApprovalHandler
 from mini_claude.tools.mcp import discover_mcp_config, load_mcp_config
@@ -51,6 +54,7 @@ Options:
   --record              Write run traces (runs/ JSONL + index) — benchmark/eval use
   --trace [RUN_ID]      Render a recorded run; omit RUN_ID to list recent runs
   --sandbox bwrap       Hard sandbox run_shell via bubblewrap (falls back with warning)
+  config [--edit]       Print the config file path; --edit opens it in $EDITOR
   -h, --help            Show this help
 
 Examples:
@@ -81,10 +85,75 @@ def parse_args() -> argparse.Namespace:
         help="render recorded run; no RUN_ID = list recent runs",
     )
     parser.add_argument("--sandbox", choices=["bwrap"], default=None, help="hard sandbox for run_shell")
+    parser.add_argument("--edit", action="store_true",
+                        help="with `config`: create the template if missing and open $EDITOR")
 
 
     parser.add_argument("--help", "-h", action="store_true")
     return parser.parse_args()
+
+
+#: `mini-claude config` 的用法（错了就照这个提示）
+CONFIG_USAGE = "用法：mini-claude config [--edit]"
+
+
+def run_config_command(
+    *,
+    edit: bool = False,
+    paths: StoragePaths | None = None,
+    console=None,
+    editor: str | None = None,
+) -> int:
+    """`mini-claude config [--edit]`：配置的访问入口（结清 B12）。
+
+    - 不带 `--edit`：打印配置文件路径；文件还不存在时连模板一起打印
+    - 带 `--edit`：文件不存在就先按模板创建（0600），再用 `$EDITOR` 打开
+    - 没设 `$EDITOR`（或编辑器起不来）→ 打印路径 + 提示，**退出码 0**：这不是错误
+
+    返回退出码；不抛异常（配置缺失本身正是这个命令要解决的问题）。
+    """
+    out = console or Console()
+    path = (paths or StoragePaths()).config_file()
+
+    if not edit:
+        out.print(f"配置文件：{path}")
+        if not path.is_file():
+            out.print(
+                "[dim]尚未创建。下面是带注释的模板：[/dim]\n"
+                + render_config_template()
+                + "\n[dim]`mini-claude config --edit` 可创建并直接打开。[/dim]"
+            )
+        return 0
+
+    if not path.is_file():
+        try:
+            write_private(path, render_config_template())
+        except OSError as e:
+            out.print(f"[red]无法创建配置文件 {path}：{e}[/red]")
+            return 1
+        out.print(f"[dim]已按模板创建：{path}[/dim]")
+
+    command = editor if editor is not None else os.environ.get("EDITOR", "")
+    try:
+        parts = shlex.split(command) if command else []
+    except ValueError:      # 引号不配对之类的编辑器命令
+        parts = []
+    if not parts:
+        out.print(
+            f"[yellow]未设置 $EDITOR[/yellow]，请自行打开：\n  {path}\n"
+            "[dim]（例如 `nano ~/.mini_claude/config.toml`；改完重启 mini-claude 生效）[/dim]"
+        )
+        return 0
+    try:
+        code = subprocess.call(parts + [str(path)])
+    except OSError as e:
+        out.print(f"[yellow]无法启动编辑器 {command!r}：{e}[/yellow]\n配置文件：{path}")
+        return 0
+    if code != 0:
+        out.print(f"[yellow]编辑器退出码 {code}[/yellow]（配置文件：{path}）")
+    else:
+        out.print(f"[dim]配置文件：{path}（改完重启 mini-claude 生效）[/dim]")
+    return 0
 
 
 def resolve_permission_mode(args: argparse.Namespace, app: AppConfig | None = None) -> str:
@@ -195,6 +264,17 @@ def run_cli() -> None:
     if args.help:
         print(HELP)
         return
+
+    # `config` 是子命令：argparse 会把它当成一次性任务的 prompt，这里短路（B12）。
+    # 放在迁移/加载配置之前 —— 配置坏的场景下，用户最需要的正是这个命令。
+    if args.prompt[:1] == ["config"]:
+        if len(args.prompt) > 1:
+            Console().print(f"[yellow]{CONFIG_USAGE}[/yellow]")
+            sys.exit(2)
+        sys.exit(run_config_command(edit=args.edit))
+    if args.edit:
+        Console().print(f"[yellow]--edit 只能配合 config 使用。{CONFIG_USAGE}[/yellow]")
+        sys.exit(2)
 
     # 旧全局目录 ~/.mini-claude → ~/.mini_claude：逐项补缺复制（幂等，不删原目录）
     try:
