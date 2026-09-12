@@ -338,7 +338,7 @@ def _cmd_resume(line: str, system_prompt: str):
     if not msgs:
         _console.print(f"[red]session '{sid}' 加载失败[/red]")
         return None
-    new_session = SessionManager("")
+    new_session = SessionManager("", session_id=sid)
     new_session.restore(msgs)
     if new_session.history and isinstance(new_session.history[0], SystemMessage):
         new_session.history[0] = SystemMessage(content=system_prompt)
@@ -574,7 +574,7 @@ async def run_repl(
                 _console.print("[dim]no saved sessions, starting fresh.[/dim]")
         msgs = load_session(session_id, str(Path.cwd())) if session_id else None
         if msgs:
-            session = SessionManager("")
+            session = SessionManager("", session_id=session_id)
             session.restore(msgs)
             if session.history and isinstance(session.history[0], SystemMessage):
                 session.history[0] = SystemMessage(content=system_prompt)
@@ -671,6 +671,10 @@ async def run_repl(
 
         run = Run(run_id=uuid.uuid4().hex[:12], task=line, cwd=Path.cwd())
         # REPL 每轮用默认预算（--max-turns 只对一次性 CLI 生效）
+        # 会话显式创建（带 session_id）：归档命名空间 = 会话 id，跨会话不串档（W4-T1）。
+        # 之前的写法依赖 loop 的 session_factory，会话拿不到 session_id。
+        if session is None:
+            session = SessionManager(system_prompt, session_id=session_id)
         prev_history = list(session.history) if session is not None else None
         task = asyncio.create_task(loop.run(
             run, line, plan.current_prompt, session=session, run_config=RunConfig(),

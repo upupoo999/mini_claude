@@ -4,6 +4,10 @@
 - compact-N.json = 第 N 次压缩前的完整上下文（含当时的摘要 + 活跃轮次）
 - /restore <seq> = 回到该时间点（加载该快照替换当前历史）
 - 元信息用于 /history 预览（首末条用户消息，判断回档到哪个阶段）
+
+按会话隔离（W4-T1）：路径为 `projects/<hash>/archives/<session_id>/compact-<seq>.json`。
+旧实现把所有会话都写在 `runs/session/` 下，`/history` 能看到别的项目的归档、
+`/restore` 可能把别的会话的历史灌进当前会话。
 """
 from __future__ import annotations
 
@@ -18,14 +22,20 @@ from mini_claude.session.store import message_from_dict, message_to_dict
 
 
 class CompactArchiver:
-    def __init__(self, runs_dir: str | Path | None = None, paths: StoragePaths | None = None):
-        # 与 recorder 共用 runs 目录，按 run_id 分目录；测试用 StoragePaths(root=tmp) 注入
-        base = (paths or DEFAULT_PATHS).runs_dir()
-        self._dir = Path(runs_dir or base)
+    def __init__(
+        self,
+        *,
+        paths: StoragePaths | None = None,
+        cwd: str | Path | None = None,
+    ):
+        # 路径由 StoragePaths 推导（测试用 StoragePaths(root=tmp) 注入隔离）；
+        # cwd = 工作区，决定 projects/<hash>/ 是哪一段。
+        self._paths = paths or DEFAULT_PATHS
+        self._cwd = str(cwd) if cwd is not None else str(Path.cwd())
 
-    def _run_dir(self, run_id: str) -> Path:
+    def _run_dir(self, session_id: str) -> Path:
         # 惰性建目录：只在实际写入时创建
-        return ensure_dir(self._dir / run_id)
+        return ensure_dir(self._paths.archives_dir(self._cwd, session_id))
 
     def snapshot(
         self,
@@ -41,6 +51,7 @@ class CompactArchiver:
             "seq": seq,
             "trigger": trigger,
             "timestamp": time.time(),
+            "session_id": run_id,
             "turns_count": len(turns),
             "message_count": len(messages),
             "first_user": _first_text(turns),

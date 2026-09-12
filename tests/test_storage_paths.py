@@ -62,6 +62,7 @@ class TestInjection(unittest.TestCase):
         self.assertEqual(data, self.paths.projects_dir() / project_key(cwd))
         self.assertEqual(self.paths.sessions_dir(cwd), data / "sessions")
         self.assertEqual(self.paths.checkpoints_dir(cwd), data / "checkpoints")
+        self.assertEqual(self.paths.archives_dir(cwd, "s-1"), data / "archives" / "s-1")
         self.assertEqual(self.paths.mcp_file(cwd), cwd / ".mini_claude" / "mcp.json")
         self.assertEqual(self.paths.memory_file(cwd), cwd / ".mini_claude" / "memory.md")
         self.assertEqual(self.paths.plans_dir(cwd), cwd / ".mini_claude" / "plans")
@@ -74,6 +75,21 @@ class TestInjection(unittest.TestCase):
         self.assertEqual(
             self.paths.skills_dirs(self.cwd),
             [self.cwd / ".mini_claude" / "skills", self.paths.skills_dir()],
+        )
+
+    def test_archives_dir_sanitizes_session_id(self):
+        """会话 id 会被拼进路径 → 必须清洗，防目录穿越（W4-T1）。"""
+        base_parent = self.paths.archives_dir(self.cwd, "s-1").parent
+        for evil in ("../../etc/passwd", "a/b", "..", "...."):
+            p = self.paths.archives_dir(self.cwd, evil)
+            self.assertEqual(p.parent, base_parent, evil)
+            self.assertNotIn("/", p.name)
+            self.assertNotIn("\\", p.name)
+            self.assertTrue(str(p.resolve()).startswith(str(base_parent.resolve())), evil)
+
+    def test_archives_dir_falls_back_for_empty_id(self):
+        self.assertEqual(
+            self.paths.archives_dir(self.cwd, "...").name, "session"
         )
 
     def test_no_side_effects(self):

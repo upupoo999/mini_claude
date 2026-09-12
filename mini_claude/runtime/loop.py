@@ -133,6 +133,12 @@ class AgentLoop:
             task = f"{task}\n\n{extra}"
         session.add_user(task)
         self.session = session
+        # 归档命名空间跟随会话：assembler 是进程内单例，而会话会切换（REPL 的
+        # /resume、一次性模式的新会话），不切命名空间就会跨会话串档（W4-T1）。
+        set_namespace = getattr(self._assembler, "set_namespace", None)
+        session_id = getattr(session, "session_id", "")
+        if set_namespace is not None and session_id:
+            set_namespace(session_id)
 
         state = RunState(run)
         state.mark_running()

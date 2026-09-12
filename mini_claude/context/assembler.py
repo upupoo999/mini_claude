@@ -65,6 +65,15 @@ class ContextAssembler:
     def namespace(self) -> str:
         return self._namespace
 
+    def set_namespace(self, name: str) -> None:
+        """切换归档命名空间（= 会话 id）。
+
+        由 loop 在绑定会话时调用：assembler 是进程内单例，而会话会切换
+        （`/resume`、新会话），归档必须跟着会话走，否则跨会话串档（W4-T1）。
+        """
+        if name:
+            self._namespace = name
+
     async def force_compress(
         self, history: list[Message], keep_recent: int | None = None
     ) -> list[Message]:

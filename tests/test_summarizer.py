@@ -1,7 +1,9 @@
 """LLM 摘要器测试：真实实现 + assembler 集成（压缩时摘要注入）。"""
 import tempfile
 import unittest
+from pathlib import Path
 
+from mini_claude.config.paths import StoragePaths
 from mini_claude.config.run import RunConfig
 from mini_claude.context.archiver import CompactArchiver
 from mini_claude.context.assembler import ContextAssembler
@@ -58,7 +60,7 @@ class TestAssemblerWithSummarizer(unittest.IsolatedAsyncioTestCase):
                 compress_turns=3, compress_force_turns=99,
                 keep_recent_turns=2, compress_cooldown=0,
             ),
-            archiver=CompactArchiver(runs_dir=tmp),
+            archiver=CompactArchiver(paths=StoragePaths(root=Path(tmp))),
             summarizer=LLMSummarizer(MockModel(["FAKE: 已完成登录和上传"])),
         )
         msgs = make_turns(5)

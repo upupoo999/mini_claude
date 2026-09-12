@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 
 from mini_claude.config.run import RunConfig
+from mini_claude.config.paths import StoragePaths
 from mini_claude.context.archiver import CompactArchiver
 from mini_claude.context.assembler import ContextAssembler
 from mini_claude.context.compressor import snip_stale_readonly, truncate_oversized_tool_results, window_drop
@@ -39,6 +40,11 @@ def cfg(**kw) -> RunConfig:
     )
     base.update(kw)
     return RunConfig(**base)
+
+
+def tmp_paths(root: str | Path) -> StoragePaths:
+    """归档写入临时根（不碰真实 ~/.mini_claude）。"""
+    return StoragePaths(root=Path(root))
 
 
 # ── 轮次切分 / 窗口化 ─────────────────────────────────────────
@@ -98,7 +104,7 @@ class TestLayer0Fixes(unittest.TestCase):
 class TestArchiver(unittest.IsolatedAsyncioTestCase):
     async def test_snapshot_list_load(self):
         tmp = tempfile.mkdtemp()
-        arch = CompactArchiver(runs_dir=tmp)
+        arch = CompactArchiver(paths=tmp_paths(tmp))
         msgs = make_turns(3)
         arch.snapshot("s1", msgs, trigger="trigger", seq=1)
         arch.snapshot("s1", msgs[:5], trigger="manual", seq=2)
@@ -114,6 +120,31 @@ class TestArchiver(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(loaded), len(msgs))
         self.assertIsNone(arch.load_archive("s1", 99))
         self.assertEqual(arch.latest_seq("s1"), 2)
+        # 归档元信息带会话 id，便于自查（W4-T1）
+        self.assertEqual(entries[0]["session_id"], "s1")
+
+    async def test_namespaces_are_isolated(self):
+        """两个会话的归档互不可见（W4-T1：旧实现共用 runs/session/）。"""
+        tmp = tempfile.mkdtemp()
+        arch = CompactArchiver(paths=tmp_paths(tmp))
+        msgs = make_turns(3)
+        arch.snapshot("session-a", msgs, trigger="trigger", seq=1)
+
+        self.assertEqual(arch.latest_seq("session-a"), 1)
+        self.assertEqual(arch.latest_seq("session-b"), 0)
+        self.assertEqual(arch.list_archives("session-b"), [])
+        self.assertIsNone(arch.load_archive("session-b", 1))
+
+    async def test_archives_live_under_project_dir(self):
+        """落盘位置：projects/<hash>/archives/<session_id>/。"""
+        tmp = Path(tempfile.mkdtemp())
+        paths = tmp_paths(tmp / "home")
+        arch = CompactArchiver(paths=paths, cwd=tmp / "workspace")
+        p = arch.snapshot("s-1", make_turns(2), trigger="manual", seq=1)
+        self.assertEqual(
+            p.parent, paths.archives_dir(tmp / "workspace", "s-1")
+        )
+        self.assertIn("archives", str(p))
 
 
 # ── 分级触发（assembler）──────────────────────────────────────
@@ -122,7 +153,7 @@ class TestAssemblerCompression(unittest.IsolatedAsyncioTestCase):
     def make(self, tmp, **kw) -> ContextAssembler:
         return ContextAssembler(
             config=cfg(**kw),
-            archiver=CompactArchiver(runs_dir=tmp),
+            archiver=CompactArchiver(paths=tmp_paths(tmp)),
         )
 
     async def test_safe_no_compression(self):
@@ -164,7 +195,7 @@ class TestAssemblerCompression(unittest.IsolatedAsyncioTestCase):
         async def fake_summarizer(dropped):
             return "FAKE SUMMARY: 完成了登录模块"
         asm = ContextAssembler(
-            config=cfg(), archiver=CompactArchiver(runs_dir=tmp), summarizer=fake_summarizer,
+            config=cfg(), archiver=CompactArchiver(paths=tmp_paths(tmp)), summarizer=fake_summarizer,
         )
         msgs = make_turns(5)
         out = await asm.assemble(msgs)

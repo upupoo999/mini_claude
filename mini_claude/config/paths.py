@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -37,6 +38,19 @@ def project_key(cwd: str | os.PathLike[str]) -> str:
     保证升级后仍能读回既有会话，不因改名丢历史。
     """
     return hashlib.sha256(str(cwd).encode()).hexdigest()[:16]
+
+
+#: 存储用的 id 白名单：只允许字母数字与 `._-`（会话 id 会被拼进路径）
+_UNSAFE_STORAGE_ID = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def safe_storage_id(raw: str, fallback: str = "session") -> str:
+    """把任意 id 清洗成可安全拼进路径的一段（防目录穿越）。
+
+    只保留 `[A-Za-z0-9._-]`；去掉首尾的 `.`（`..` 会变成空 → 回退 fallback）。
+    """
+    safe = _UNSAFE_STORAGE_ID.sub("_", str(raw)).strip(". ")
+    return safe or fallback
 
 
 def ensure_dir(path: str | os.PathLike[str]) -> Path:
@@ -119,6 +133,14 @@ class StoragePaths:
     def checkpoints_dir(self, cwd: str | os.PathLike[str]) -> Path:
         """某工作区的文件检查点目录（`/undo`）。"""
         return self.project_data_dir(cwd) / "checkpoints"
+
+    def archives_dir(self, cwd: str | os.PathLike[str], session_id: str) -> Path:
+        """某会话的压缩归档目录：`projects/<hash>/archives/<session_id>/`。
+
+        按会话隔离（W4-T1）：旧实现把所有会话的归档都写在 `runs/session/` 下，
+        `/history` 与 `/restore` 会跨会话串档。
+        """
+        return self.project_data_dir(cwd) / "archives" / safe_storage_id(session_id)
 
     @property
     def legacy_root(self) -> Path:

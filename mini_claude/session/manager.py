@@ -4,6 +4,9 @@ loop 通过它追加消息；snapshot/rollback 用于中断回滚（旧 chat() �
 """
 from __future__ import annotations
 
+import time
+import uuid
+
 from mini_claude.core.messages import (
     AssistantMessage,
     Message,
@@ -15,7 +18,11 @@ from mini_claude.core.messages import (
 
 
 class SessionManager:
-    def __init__(self, system_prompt: str = ""):
+    def __init__(self, system_prompt: str = "", *, session_id: str = ""):
+        # 会话 id：归档命名空间与会话落盘文件名都用它。
+        # 缺省自生成唯一 id —— 经 session_factory 创建的会话（一次性 / benchmark）
+        # 因此不会共用归档目录（W4-T1）。
+        self.session_id = session_id or f"s-{time.strftime('%m%d-%H%M%S')}-{uuid.uuid4().hex[:4]}"
         self._history: list[Message] = []
         if system_prompt:
             self._history.append(SystemMessage(content=system_prompt))
