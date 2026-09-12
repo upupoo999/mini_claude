@@ -16,7 +16,7 @@ from pathlib import Path
 from mini_claude.bootstrap.agent_factory import create_agent
 from mini_claude.bootstrap.system_prompt import DEFAULT_SYSTEM_PROMPT
 from mini_claude.config.agent import AgentConfig, ModelConfig
-from mini_claude.config.loader import load_model_config
+from mini_claude.config.loader import load_app_config
 from mini_claude.config.run import RunConfig
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
@@ -60,10 +60,10 @@ async def run_task(
     copy_task(task, work)
 
     # ② headless agent
-    # model=None → 真实 OpenAI 兼容（读 ~/.mini_claude/config.json）
+    # model=None → 真实 OpenAI 兼容（读 ~/.mini_claude/config.toml）
     # model=MockModel → 测试注入，config.model.name 只是记账标签（不触发读配置）
     model_config = (
-        load_model_config() if model is None
+        load_app_config().model if model is None
         else ModelConfig(name=getattr(model, "name", "mock"))
     )
     config = AgentConfig(

@@ -1,0 +1,339 @@
+"""W4-T7：config.toml 读取与校验。
+
+三类行为要分开锁住：
+1. 结构性问题（缺 model / provider 段 / api_key）→ 报错且不静默降级；
+2. 可选项的毛病（未知键、越界、类型错）→ 一行告警 + 默认值，不崩在启动路径；
+3. provider 段的请求参数 → **原样透传**（不同 provider 参数不同，程序不解释）。
+"""
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+from mini_claude.config.loader import (
+    ConfigError,
+    load_app_config,
+    migration_hint,
+    render_config_template,
+)
+from mini_claude.config.paths import StoragePaths
+from mini_claude.config.run import RunConfig
+from mini_claude.config.specs import (
+    AgentSpec,
+    ContextSpec,
+    parse_app_config,
+)
+
+WARN_LOGGER = "mini_claude.config.specs"
+
+
+def toml(**sections) -> dict:
+    """用 tomllib 解析一段拼出来的 TOML，避免测试里手写 dict 与真实路径脱节。"""
+    lines: list[str] = []
+    for key, value in sections.items():
+        if isinstance(value, dict):
+            continue
+        lines.append(f"{key} = {value!r}")
+    for name, body in sections.items():
+        if not isinstance(body, dict):
+            continue
+        lines.append(f"[{name}]")
+        for k, v in body.items():
+            if isinstance(v, dict):
+                continue
+            lines.append(f"{k} = {v!r}")
+        for k, v in body.items():
+            if not isinstance(v, dict):
+                continue
+            lines.append(f"[{name}.{k}]")
+            for kk, vv in v.items():
+                lines.append(f"{kk} = {vv!r}")
+    return tomllib.loads("\n".join(lines))
+
+
+def minimal(**overrides) -> dict:
+    """最小合法配置（provider 段可整体替换）。"""
+    provider = {"api_key": "sk-test"}
+    provider.update(overrides.pop("provider", {}))
+    data = {"model": "m", "model_provider": "p", "model_providers": {"p": provider}}
+    data.update(overrides)
+    return data
+
+
+class TestParseAppConfig(unittest.TestCase):
+    def test_最小配置(self):
+        app = parse_app_config(minimal())
+        self.assertEqual(app.model.name, "m")
+        self.assertEqual(app.model.api_key, "sk-test")
+        self.assertIsNone(app.model.base_url)
+        self.assertEqual(app.model.extra, {})
+        self.assertEqual(app.agent, AgentSpec())
+        self.assertEqual(app.context, ContextSpec())
+
+    def test_未识别参数原样透传(self):
+        app = parse_app_config(minimal(provider={
+            "api_key": "sk-1", "base_url": "https://x/v1",
+            "temperature": 0.2, "max_tokens": 8192, "reasoning_effort": "low",
+        }))
+        self.assertEqual(app.model.base_url, "https://x/v1")
+        self.assertEqual(
+            app.model.extra,
+            {"temperature": 0.2, "max_tokens": 8192, "reasoning_effort": "low"},
+        )
+
+    def test_provider_name_不进请求参数(self):
+        """provider 段的 name 是显示名，不能当请求参数发出去。"""
+        app = parse_app_config(minimal(provider={"api_key": "sk-1", "name": "MicuAPI"}))
+        self.assertNotIn("name", app.model.extra)
+
+    def test_多余空白被去除(self):
+        app = parse_app_config(minimal(model="  gpt-4o  ", provider={"api_key": " sk-1 "}))
+        self.assertEqual(app.model.name, "gpt-4o")
+        self.assertEqual(app.model.api_key, "sk-1")
+
+    def test_agent_段(self):
+        app = parse_app_config(minimal(agent={
+            "permission_mode": "plan", "max_turns": 7, "timeout_s": 60,
+            "tools": ["read_file"], "system_prompt": "你是一个学术助手",
+        }))
+        self.assertEqual(app.agent.permission_mode, "plan")
+        self.assertEqual(app.agent.max_turns, 7)
+        self.assertEqual(app.agent.timeout_s, 60.0)
+        self.assertEqual(app.agent.tools, ["read_file"])
+        self.assertEqual(app.agent.system_prompt, "你是一个学术助手")
+
+    def test_timeout_zero_表示不限(self):
+        app = parse_app_config(minimal(agent={"timeout_s": 0}))
+        self.assertIsNone(app.agent.timeout_s)
+
+    def test_context_段(self):
+        app = parse_app_config(minimal(context={"window": 32768, "threshold": 0.5,
+                                                "cooldown": 0}))
+        self.assertEqual(app.context.window, 32768)
+        self.assertEqual(app.context.threshold, 0.5)
+        self.assertEqual(app.context.cooldown, 0)
+        self.assertEqual(app.context.keep_recent, ContextSpec().keep_recent)
+
+    def test_context_默认值与_RunConfig_一致(self):
+        """防漂移：两处默认值必须一致，否则"配置文件缺省"会与程序默认不同。"""
+        spec, run = ContextSpec(), RunConfig()
+        mapping = {
+            "window": "max_context_window",
+            "threshold": "compress_threshold",
+            "force_threshold": "compress_force_threshold",
+            "warn_ratio": "compress_warn_ratio",
+            "turns": "compress_turns",
+            "force_turns": "compress_force_turns",
+            "keep_recent": "keep_recent_turns",
+            "keep_recent_manual": "keep_recent_manual",
+            "keep_recent_force": "keep_recent_force",
+            "cooldown": "compress_cooldown",
+        }
+        for spec_field, run_field in mapping.items():
+            self.assertEqual(
+                getattr(spec, spec_field), getattr(run, run_field), spec_field
+            )
+
+    def test_agent_默认值与_RunConfig_一致(self):
+        self.assertEqual(AgentSpec().max_turns, RunConfig().max_turns)
+        self.assertEqual(AgentSpec().timeout_s, RunConfig().timeout_s)
+
+
+class TestModelNameOrDefault(unittest.TestCase):
+    """展示场景（eval 报告标签）不该因配置缺失而中断。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="mini-claude-name-"))
+        self.paths = StoragePaths(root=self.tmp / "home")
+
+    def test_配置缺失时回退(self):
+        from mini_claude.config.loader import model_name_or_default
+
+        self.assertEqual(model_name_or_default(paths=self.paths), "mini-claude")
+
+    def test_读到模型名(self):
+        from mini_claude.config.loader import model_name_or_default
+
+        p = self.paths.config_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text('model = "m1"\nmodel_provider = "p"\n'
+                     '[model_providers.p]\napi_key = "k"\n', encoding="utf-8")
+        self.assertEqual(model_name_or_default(paths=self.paths), "m1")
+
+
+class TestStructuralErrors(unittest.TestCase):
+    def assertError(self, data, fragment):
+        with self.assertRaises(ConfigError) as ctx:
+            parse_app_config(data, source="/tmp/config.toml")
+        self.assertIn(fragment, str(ctx.exception))
+
+    def test_顶层不是表(self):
+        self.assertError(["x"], "顶层")
+
+    def test_缺_model(self):
+        self.assertError({"model_provider": "p", "model_providers": {"p": {"api_key": "k"}}},
+                         '"model"')
+
+    def test_缺_model_provider(self):
+        self.assertError({"model": "m"}, '"model_provider"')
+
+    def test_缺_model_providers_段(self):
+        self.assertError({"model": "m", "model_provider": "p"}, "model_providers")
+
+    def test_provider_不存在(self):
+        self.assertError(minimal(model_provider="nope"), "[model_providers.nope]")
+        # 报错要给出已定义的 provider，方便对照
+        with self.assertRaises(ConfigError) as ctx:
+            parse_app_config(minimal(model_provider="nope"))
+        self.assertIn("p", str(ctx.exception))
+
+    def test_api_key_必填(self):
+        self.assertError(minimal(provider={"api_key": ""}), "api_key")
+        self.assertError({"model": "m", "model_provider": "p",
+                          "model_providers": {"p": {}}}, "api_key")
+
+    def test_base_url_类型错(self):
+        self.assertError(minimal(provider={"api_key": "k", "base_url": 123}), "base_url")
+
+    def test_保留键被拒(self):
+        for key, value in (("messages", "[]"), ("tools", "[]"), ("stream", "true"),
+                           ("model", "'x'"), ("extra", "{}")):
+            self.assertError(minimal(provider={"api_key": "k", key: value}), "保留字段")
+
+    def test_api_key_不进报错文本(self):
+        with self.assertRaises(ConfigError) as ctx:
+            parse_app_config(minimal(provider={"api_key": "sk-supersecret", "stream": True}))
+        self.assertNotIn("sk-supersecret", str(ctx.exception))
+
+
+class TestLenientValues(unittest.TestCase):
+    """可选项写错：一行告警 + 默认值，不报错。"""
+
+    def test_未知顶层键告警(self):
+        with self.assertLogs(WARN_LOGGER, level="WARNING") as logs:
+            parse_app_config(minimal(nope=1))
+        self.assertIn("nope", "\n".join(logs.output))
+
+    def test_agent_未知键告警并忽略(self):
+        with self.assertLogs(WARN_LOGGER, level="WARNING") as logs:
+            app = parse_app_config(minimal(agent={"nope": 1}))
+        self.assertIn("nope", "\n".join(logs.output))
+        self.assertEqual(app.agent, AgentSpec())
+
+    def test_窗口非法用默认(self):
+        from mini_claude.config.loader import ConfigError  # noqa: F401  (确保不抛)
+        with self.assertLogs(WARN_LOGGER, level="WARNING"):
+            app = parse_app_config(minimal(context={"window": -1}))
+        self.assertEqual(app.context.window, ContextSpec().window)
+
+    def test_阈值越界用默认(self):
+        with self.assertLogs(WARN_LOGGER, level="WARNING"):
+            app = parse_app_config(minimal(context={"threshold": 1.5, "warn_ratio": 0}))
+        self.assertEqual(app.context.threshold, ContextSpec().threshold)
+        self.assertEqual(app.context.warn_ratio, ContextSpec().warn_ratio)
+
+    def test_保留轮数为零用默认(self):
+        with self.assertLogs(WARN_LOGGER, level="WARNING"):
+            app = parse_app_config(minimal(context={"keep_recent": 0}))
+        self.assertEqual(app.context.keep_recent, ContextSpec().keep_recent)
+
+    def test_非法权限模式用默认(self):
+        with self.assertLogs(WARN_LOGGER, level="WARNING"):
+            app = parse_app_config(minimal(agent={"permission_mode": "wat"}))
+        self.assertEqual(app.agent.permission_mode, "default")
+
+    def test_tools_类型错用默认(self):
+        with self.assertLogs(WARN_LOGGER, level="WARNING"):
+            app = parse_app_config(minimal(agent={"tools": "read_file"}))
+        self.assertEqual(app.agent.tools, [])
+
+    def test_段类型错用默认(self):
+        with self.assertLogs(WARN_LOGGER, level="WARNING"):
+            app = parse_app_config(minimal(agent="nope"))
+        self.assertEqual(app.agent, AgentSpec())
+
+
+class TestLoadFromDisk(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="mini-claude-toml-"))
+        self.paths = StoragePaths(root=self.tmp / "home")
+
+    def _write(self, text: str) -> Path:
+        p = self.paths.config_file()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_从注入的根目录读取(self):
+        self._write(
+            'model = "glm-5.3-flash"\n'
+            'model_provider = "micuapi"\n'
+            "\n"
+            "[model_providers.micuapi]\n"
+            'base_url = "https://www.micuapi.ai/v1"\n'
+            'api_key = "sk-1"\n'
+            "temperature = 0.2\n"
+            "\n"
+            "[context]\n"
+            "window = 131072\n"
+        )
+        app = load_app_config(paths=self.paths)
+        self.assertEqual(app.model.name, "glm-5.3-flash")
+        self.assertEqual(app.model.base_url, "https://www.micuapi.ai/v1")
+        self.assertEqual(app.model.extra, {"temperature": 0.2})
+        self.assertEqual(app.context.window, 131072)
+
+    def test_文件缺失给出路径与模板(self):
+        with self.assertRaises(ConfigError) as ctx:
+            load_app_config(paths=self.paths)
+        msg = str(ctx.exception)
+        self.assertIn(str(self.paths.config_file()), msg)
+        self.assertIn("mini-claude config", msg)
+        self.assertIn("[model_providers.", msg)     # 模板内容
+
+    def test_只有旧_config_json_时给迁移指引(self):
+        legacy = self.paths.legacy_config_file()
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text('{"model": {"name": "old"}}', encoding="utf-8")
+
+        with self.assertRaises(ConfigError) as ctx:
+            load_app_config(paths=self.paths)
+        msg = str(ctx.exception)
+        self.assertIn("config.json", msg)
+        self.assertIn("TOML", msg)
+        self.assertIn(str(legacy), msg)
+
+        hint = migration_hint(self.paths)
+        self.assertIsNotNone(hint)
+        self.assertIn(str(self.paths.config_file()), hint)
+
+    def test_没有旧文件则无迁移提示(self):
+        self.assertIsNone(migration_hint(self.paths))
+
+    def test_语法错误报出行号(self):
+        self._write('model = "m"\nmodel_provider = \n')
+        with self.assertRaises(ConfigError) as ctx:
+            load_app_config(paths=self.paths)
+        msg = str(ctx.exception)
+        self.assertIn("TOML", msg)
+        self.assertIn("line", msg.lower())
+
+    def test_模板是合法_TOML(self):
+        data = tomllib.loads(render_config_template())
+        self.assertEqual(data["model"], "gpt-4o")
+        self.assertIn("openai", data["model_providers"])
+        self.assertIn("agent", data)
+        self.assertIn("context", data)
+
+    def test_模板经解析得到默认值(self):
+        """模板里写出来的值应与默认值一致（防止模板和代码各说各话）。"""
+        app = parse_app_config(tomllib.loads(render_config_template()))
+        # 模板的 api_key 是占位符，只为解析通过
+        self.assertEqual(app.model.name, "gpt-4o")
+        self.assertEqual((app.context.window, app.context.threshold),
+                         (ContextSpec().window, ContextSpec().threshold))
+        self.assertEqual(app.agent.max_turns, RunConfig().max_turns)
+
+
+if __name__ == "__main__":
+    unittest.main()

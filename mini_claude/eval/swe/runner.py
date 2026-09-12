@@ -14,7 +14,7 @@ from pathlib import Path
 from mini_claude.bootstrap.agent_factory import create_agent
 from mini_claude.bootstrap.system_prompt import DEFAULT_SYSTEM_PROMPT
 from mini_claude.config.agent import AgentConfig, ModelConfig
-from mini_claude.config.loader import load_model_config
+from mini_claude.config.loader import load_app_config
 from mini_claude.config.run import RunConfig
 from mini_claude.core.run import Run
 from mini_claude.observability.stats import StatsHook, StatsLedger
@@ -108,7 +108,7 @@ async def run_swe_instance(
     print(f"[swe] {instance_id}: 仓库就绪，agent 开始修复...", file=sys.stderr, flush=True)
 
     model_config = (
-        load_model_config() if model is None
+        load_app_config().model if model is None
         else ModelConfig(name=getattr(model, "name", "mock"))
     )
     config = AgentConfig(

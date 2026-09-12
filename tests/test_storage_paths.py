@@ -49,7 +49,8 @@ class TestInjection(unittest.TestCase):
 
     def test_expected_layout(self):
         root = self.paths.root
-        self.assertEqual(self.paths.config_file(), root / "config.json")
+        self.assertEqual(self.paths.config_file(), root / "config.toml")
+        self.assertEqual(self.paths.legacy_config_file(), root / "config.json")
         self.assertEqual(self.paths.settings_file(), root / "settings.json")
         self.assertEqual(self.paths.claude_md_file(), root / "CLAUDE.md")
         self.assertEqual(self.paths.skills_dir(), root / "skills")

@@ -4,7 +4,7 @@
     python -m mini_claude.eval --exercises-dir <polyglot-benchmark> \
         --lang python --sample 20 --out /results
 
-模型：读 ~/.mini_claude/config.json（见 `mini-claude config`）
+模型：读 ~/.mini_claude/config.toml（见 `mini-claude config`）
 """
 from __future__ import annotations
 

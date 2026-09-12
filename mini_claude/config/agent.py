@@ -4,7 +4,7 @@
 长期不变，由 bootstrap 解析成运行时实例。
 
 ModelConfig 是**纯数据**：不自读环境变量，唯一来源是配置文件
-`~/.mini_claude/config.json`（读取与校验见 `config/loader.py`）。
+`~/.mini_claude/config.toml`（读取与校验见 `config/loader.py` / `config/specs.py`）。
 """
 from __future__ import annotations
 

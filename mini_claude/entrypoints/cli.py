@@ -21,7 +21,7 @@ from mini_claude.observability.tracing import render_trajectory_from_file
 from mini_claude.session.store import list_sessions
 from mini_claude.runtime.hooks import ProtectDotenvHook
 from mini_claude.config.agent import AgentConfig
-from mini_claude.config.loader import ConfigError, load_model_config
+from mini_claude.config.loader import ConfigError, load_app_config
 from mini_claude.config.migrate import migrate_legacy_root
 from mini_claude.runtime.loop import RunAborted
 from mini_claude.config.paths import StoragePaths
@@ -55,7 +55,7 @@ Examples:
   mini-claude "fix the bug"
   mini-claude --yolo "run tests and fix failures"
 
-Model settings come from ~/.mini_claude/config.json (see `mini-claude config`).
+Model settings come from ~/.mini_claude/config.toml (see `mini-claude config`).
 """
 
 
@@ -105,7 +105,7 @@ def build_config(
     args: argparse.Namespace, paths: StoragePaths | None = None
 ) -> tuple[AgentConfig, str | None]:
     """从配置文件组装 AgentConfig。配置缺失/非法 → ConfigError（不静默降级）。"""
-    model_config = load_model_config(paths=paths)
+    model_config = load_app_config(paths=paths).model
     plan_path = None
     system_prompt = DEFAULT_SYSTEM_PROMPT
     if args.plan:

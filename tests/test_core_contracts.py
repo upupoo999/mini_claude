@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import inspect
 import ast
-import json
 import os
 import sys
 import tempfile
@@ -16,12 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 from mini_claude.config.agent import ModelConfig
-from mini_claude.config.loader import (
-    ConfigError,
-    load_model_config,
-    model_name_or_default,
-    parse_model_config,
-)
+from mini_claude.config.loader import ConfigError
 from mini_claude.config.paths import StoragePaths
 from mini_claude.core import protocols
 from mini_claude.core.events import EVENT_SCHEMA_VERSION
@@ -44,112 +38,6 @@ class TestModelConfigIsEnvFree(unittest.TestCase):
         self.assertIsNone(cfg.base_url)
         self.assertEqual(cfg.extra, {})
         self.assertEqual(cfg.name, "mock")
-
-
-class TestParseModelConfig(unittest.TestCase):
-    def test_minimal(self):
-        cfg = parse_model_config({"model": {"name": " gpt-4o ", "api_key": "sk-1"}})
-        self.assertEqual(cfg.name, "gpt-4o")     # 两端空白会被去掉
-        self.assertEqual(cfg.api_key, "sk-1")
-        self.assertIsNone(cfg.base_url)
-        self.assertEqual(cfg.extra, {})
-
-    def test_extra_from_flat_and_nested(self):
-        cfg = parse_model_config({"model": {
-            "name": "m", "api_key": "k", "base_url": "https://x/v1",
-            "temperature": 0.2,                       # 扁平写法
-            "extra": {"top_p": 0.9, "reasoning_effort": "low"},   # 集中写法
-        }})
-        self.assertEqual(cfg.base_url, "https://x/v1")
-        self.assertEqual(cfg.extra, {"top_p": 0.9, "reasoning_effort": "low", "temperature": 0.2})
-
-    def test_file_wins_over_env(self):
-        env = {"MINI_CLAUDE_MODEL": "env-model", "OPENAI_API_KEY": "env-key"}
-        with mock.patch.dict(os.environ, env):
-            cfg = parse_model_config({"model": {"name": "file-model", "api_key": "file-key"}})
-        self.assertEqual((cfg.name, cfg.api_key), ("file-model", "file-key"))
-
-
-class TestConfigErrors(unittest.TestCase):
-    def assertError(self, data, fragment):
-        with self.assertRaises(ConfigError) as ctx:
-            parse_model_config(data)
-        self.assertIn(fragment, str(ctx.exception))
-
-    def test_top_level_not_object(self):
-        self.assertError([], "顶层")
-
-    def test_missing_model_section(self):
-        self.assertError({}, '"model"')
-
-    def test_name_required(self):
-        self.assertError({"model": {"api_key": "k"}}, '"name"')
-        self.assertError({"model": {"name": "  ", "api_key": "k"}}, '"name"')
-
-    def test_api_key_required(self):
-        self.assertError({"model": {"name": "m"}}, '"api_key"')
-        self.assertError({"model": {"name": "m", "api_key": ""}}, '"api_key"')
-
-    def test_base_url_type(self):
-        self.assertError({"model": {"name": "m", "api_key": "k", "base_url": 123}}, "base_url")
-
-    def test_extra_must_be_object(self):
-        self.assertError({"model": {"name": "m", "api_key": "k", "extra": [1]}}, '"extra"')
-
-    def test_reserved_key_rejected(self):
-        self.assertError({"model": {"name": "m", "api_key": "k", "stream": False}}, "保留字段")
-        self.assertError({"model": {"name": "m", "api_key": "k", "extra": {"model": "x"}}}, "保留字段")
-
-    def test_conflicting_key_rejected(self):
-        self.assertError(
-            {"model": {"name": "m", "api_key": "k", "temperature": 1, "extra": {"temperature": 2}}},
-            "同时写在",
-        )
-
-    def test_api_key_not_leaked_in_error(self):
-        """报错信息里不能出现 key 的内容。"""
-        with self.assertRaises(ConfigError) as ctx:
-            parse_model_config({"model": {"name": "m", "api_key": "sk-supersecret",
-                                          "extra": {"stream": True}}})
-        self.assertNotIn("sk-supersecret", str(ctx.exception))
-
-
-class TestLoadModelConfig(unittest.TestCase):
-    def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="mini-claude-config-"))
-        self.paths = StoragePaths(root=self.tmp / "home")
-
-    def _write(self, payload) -> Path:
-        p = self.paths.config_file()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps(payload), encoding="utf-8")
-        return p
-
-    def test_loads_from_injected_root(self):
-        self._write({"model": {"name": "m", "api_key": "k", "temperature": 0.1}})
-        cfg = load_model_config(paths=self.paths)
-        self.assertEqual(cfg.name, "m")
-        self.assertEqual(cfg.extra, {"temperature": 0.1})
-
-    def test_missing_file_points_to_config_command(self):
-        with self.assertRaises(ConfigError) as ctx:
-            load_model_config(paths=self.paths)
-        msg = str(ctx.exception)
-        self.assertIn("mini-claude config", msg)
-        self.assertIn(str(self.paths.config_file()), msg)
-
-    def test_broken_json(self):
-        p = self.paths.config_file()
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("{ not json", encoding="utf-8")
-        with self.assertRaises(ConfigError) as ctx:
-            load_model_config(paths=self.paths)
-        self.assertIn("JSON", str(ctx.exception))
-
-    def test_model_name_or_default_falls_back(self):
-        self.assertEqual(model_name_or_default(paths=self.paths), "mini-claude")
-        self._write({"model": {"name": "m", "api_key": "k"}})
-        self.assertEqual(model_name_or_default(paths=self.paths), "m")
 
 
 class TestCoreZeroDependency(unittest.TestCase):
@@ -189,7 +77,10 @@ class TestCliConfigWiring(unittest.TestCase):
         cfg_file = paths.config_file()
         cfg_file.parent.mkdir(parents=True, exist_ok=True)
         cfg_file.write_text(
-            json.dumps({"model": {"name": "wired-model", "api_key": "k"}}),
+            'model = "wired-model"\n'
+            'model_provider = "p"\n'
+            "[model_providers.p]\n"
+            'api_key = "k"\n',
             encoding="utf-8",
         )
         args = types.SimpleNamespace(plan=False, yolo=False, accept_edits=False, dont_ask=False)
@@ -212,7 +103,7 @@ class TestCliConfigWiring(unittest.TestCase):
         from mini_claude.entrypoints import cli
 
         with mock.patch.object(cli, "migrate_legacy_root", return_value=[]), \
-             mock.patch.object(cli, "load_model_config", side_effect=ConfigError("配置缺失啦")), \
+             mock.patch.object(cli, "load_app_config", side_effect=ConfigError("配置缺失啦")), \
              mock.patch.object(sys, "argv", ["mini-claude", "hi"]), \
              mock.patch.object(cli.Console, "print") as printed:
             with self.assertRaises(SystemExit) as ctx:

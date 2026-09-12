@@ -146,10 +146,10 @@ class OpenAIModelProvider:
     def __init__(self, config: ModelConfig):
         self._config = config
         # 显式拒绝「没有 key」：否则 openai SDK 会自己回落读 $OPENAI_API_KEY，
-        # 绕开「配置只来自 config.json」的约定（本地无鉴权服务可填占位串）。
+        # 绕开「配置只来自 config.toml」的约定（本地无鉴权服务可填占位串）。
         if not config.api_key:
             raise ValueError(
-                "缺少 model.api_key：请在 ~/.mini_claude/config.json 中配置"
+                "缺少 model.api_key：请在 ~/.mini_claude/config.toml 中配置"
                 "（本地无鉴权的服务填任意占位串即可）"
             )
         self._client = AsyncOpenAI(

@@ -4,7 +4,7 @@
 
 用法：
     python -m mini_claude.eval.swe --num 10 --out bench-results/swe
-模型：读 ~/.mini_claude/config.json（见 `mini-claude config`）
+模型：读 ~/.mini_claude/config.toml（见 `mini-claude config`）
 依赖：pip install datasets swebench
 """
 from __future__ import annotations

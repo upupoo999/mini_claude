@@ -95,7 +95,11 @@ class StoragePaths:
 
     # ── 全局：配置与机器级数据 ────────────────────────────────
     def config_file(self) -> Path:
-        """`~/.mini_claude/config.json`：模型配置（唯一配置入口）。"""
+        """`~/.mini_claude/config.toml`：配置（唯一入口；TOML，对齐 Codex）。"""
+        return self.root / "config.toml"
+
+    def legacy_config_file(self) -> Path:
+        """`~/.mini_claude/config.json`：W4-T7 之前的配置格式（只用于迁移提示）。"""
         return self.root / "config.json"
 
     def settings_file(self) -> Path:
