@@ -9,7 +9,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from mini_claude.config.paths import StoragePaths
 from mini_claude.config.run import RunConfig
+from mini_claude.context.archiver import CompactArchiver
 from mini_claude.context.assembler import ContextAssembler
 from mini_claude.context.state import CompressionState
 from mini_claude.core.messages import SystemMessage
@@ -198,6 +200,44 @@ class TestLoopBindsStatePerSession(unittest.IsolatedAsyncioTestCase):
         await asm.assemble(s.history, "hi", state=s.state, revision=s.revision)
         self.assertIsNone(s.state.baseline_tokens, "历史被换掉后基线必须失效")
         self.assertEqual(s.state.accumulated, 0)
+
+    async def test_真实usage驱动压缩(self):
+        """端到端：响应回填的真实 prompt_tokens 进入下一轮判定并触发压缩。
+
+        32k 窗口 + 真实 29k → 0.906 ≥ 0.8；纯估算（小事历史）永远到不了这个水位。
+        """
+        asm = ContextAssembler(
+            config=RunConfig(max_context_window=32000, compress_turns=999),
+            archiver=CompactArchiver(
+                paths=StoragePaths(root=self.tmp / "home"), cwd=self.tmp
+            ),
+        )
+        loop = AgentLoop(
+            model=FixedUsageModel(29000),
+            registry=ToolRegistry(),
+            executor=ToolExecutor(ToolRegistry()),
+            policy=DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS),
+            approval=AutoApprove(),
+            session_factory=SessionManager,
+            tool_names=[],
+            run_config=RunConfig(max_context_window=32000, compress_turns=999),
+            assembler=asm,
+            state_factory=CompressionState,
+        )
+        s = SessionManager("sys", session_id="s-a")
+        await loop.run(Run(run_id="r1", task="hi", cwd=self.tmp), "hi", "sys", session=s)
+        self.assertEqual(s.state.last_judge_basis, "estimate", "第一轮还没有真值")
+        self.assertEqual(len(asm.archiver.list_archives("s-a")), 0)
+
+        await loop.run(Run(run_id="r2", task="再来", cwd=self.tmp), "再来", "sys", session=s)
+        self.assertEqual(s.state.last_judge_basis, "baseline")
+        # 真值 + 测量点之后新增的两条消息（上一轮 assistant + 本轮 user，约 9 token）
+        self.assertGreaterEqual(s.state.last_judge_tokens, 29000)
+        self.assertLess(s.state.last_judge_tokens, 29500)
+        self.assertEqual(
+            len(asm.archiver.list_archives("s-a")), 1,
+            "真实水位超阈值 → 归档并压缩",
+        )
 
     async def test_无_state_factory_时不报错(self):
         loop = AgentLoop(

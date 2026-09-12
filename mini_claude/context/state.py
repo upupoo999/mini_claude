@@ -45,6 +45,11 @@ class CompressionState:
     # ── 压缩后待注入 ──
     pending_injections: list[ContextItem] = field(default_factory=list)
 
+    # ── 判定可观测（W4-T5：诊断 / 测试 / 将来的 /stats）──
+    last_judge_tokens: int = 0        # 本轮判定用的 token 数
+    last_judge_basis: str = "estimate"  # 判定依据：baseline（真值）或 estimate
+    last_injection_tokens: int = 0    # 上一轮注入量（基线里已含，增量要减掉）
+
     # ── usage 基线 ──
     def note_usage(self, prompt_tokens: int, *, mark: int, revision: int) -> None:
         """记录一次真实 usage：`mark` = 当时历史长度，`revision` = 当时历史版本。"""

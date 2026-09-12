@@ -9,7 +9,9 @@ from mini_claude.config.paths import StoragePaths
 from mini_claude.context.archiver import CompactArchiver
 from mini_claude.context.assembler import ContextAssembler
 from mini_claude.context.compressor import snip_stale_readonly, truncate_oversized_tool_results, window_drop
+from mini_claude.context.state import CompressionState
 from mini_claude.context.turns import drop_oldest_turns, split_turns
+from mini_claude.core.protocols import ContextItem
 from mini_claude.core.messages import (
     AssistantMessage,
     Message,
@@ -245,6 +247,118 @@ class TestAssemblerCompression(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(st.sync_revision(session.revision))
         self.assertEqual(st.accumulated, 0)
         self.assertIsNone(st.baseline_tokens)
+
+
+# ── 混合判定：真实 usage + 增量估算（W4-T5）──────────────────
+
+class _FixedSource:
+    """内容固定的 ContextSource：验证"同样的注入不重复计数"。"""
+
+    def __init__(self, text: str):
+        self._text = text
+
+    async def collect(self, task, history):
+        return [ContextItem(kind="memory", text=self._text)]
+
+
+class TestHybridJudge(unittest.IsolatedAsyncioTestCase):
+    def make(self, tmp, **kw) -> ContextAssembler:
+        return ContextAssembler(
+            config=cfg(**kw), archiver=CompactArchiver(paths=tmp_paths(tmp))
+        )
+
+    async def test_有基线时用真实值触发压缩(self):
+        tmp = tempfile.mkdtemp()
+        # 32k 窗口 + 真实 prompt 29k → 0.906 ≥ 0.8 触发（纯估算只有几十 token，不会触发）
+        asm = self.make(tmp, max_context_window=32000, compress_turns=999)
+        msgs = make_turns(2)
+        st = CompressionState()
+        st.note_usage(29000, mark=len(msgs), revision=0)
+
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(st.last_judge_basis, "baseline")
+        self.assertEqual(st.last_judge_tokens, 29000)
+        self.assertEqual(len(asm.archiver.list_archives("session")), 1)
+
+    async def test_基线失效时退回估算(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp, max_context_window=32000, compress_turns=999)
+        msgs = make_turns(2)
+        st = CompressionState()
+        st.note_usage(29000, mark=len(msgs), revision=0)
+
+        # revision 变了（/restore、ESC 回退、/resume 到别的会话）→ 基线不可用
+        await asm.assemble(msgs, state=st, revision=1)
+        self.assertEqual(st.last_judge_basis, "estimate")
+        self.assertLess(st.last_judge_tokens, 1000)
+        self.assertEqual(len(asm.archiver.list_archives("session")), 0)
+
+    async def test_增量只算新增消息(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp, max_context_window=1_000_000, compress_turns=999)
+        msgs = make_turns(2)
+        st = CompressionState()
+        st.note_usage(1000, mark=len(msgs), revision=0)
+
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(st.last_judge_tokens, 1000, "测量点之后没有新增 → 等于基线")
+
+        added = [UserMessage(content="新的请求"), AssistantMessage(content="回答")]
+        msgs.extend(added)
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(
+            st.last_judge_tokens,
+            1000 + asm._estimator.estimate_messages(added),
+            "判定 = 真值 + 仅新增部分",
+        )
+
+    async def test_无基线时等于纯估算(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp, max_context_window=1_000_000, compress_turns=999)
+        msgs = make_turns(3)
+        st = CompressionState()
+
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(st.last_judge_basis, "estimate")
+        self.assertEqual(st.last_judge_tokens, asm._estimator.estimate_messages(msgs))
+
+    async def test_稳定注入不每轮重复计数(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp, max_context_window=1_000_000, compress_turns=999)
+        asm.add_source(_FixedSource("CLAUDE.md 里的项目规范 " * 20))
+        msgs = make_turns(2)
+        st = CompressionState()
+        st.note_usage(5000, mark=len(msgs), revision=0)
+
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertGreater(st.last_judge_tokens, 5000, "第一轮注入要算进判定")
+
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(
+            st.last_judge_tokens, 5000,
+            "同样的注入已经包含在基线里，第二轮不该再加一份",
+        )
+
+    async def test_注入变大时只算增量(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp, max_context_window=1_000_000, compress_turns=999)
+        src = _FixedSource("x" * 400)
+        asm.add_source(src)
+        msgs = make_turns(2)
+        st = CompressionState()
+        st.note_usage(5000, mark=len(msgs), revision=0)
+
+        await asm.assemble(msgs, state=st, revision=0)
+        # 第一轮之后模型回报真值（含当时的 100 token 注入）→ 这才是基线该有的样子
+        st.note_usage(st.last_judge_tokens, mark=len(msgs), revision=0)
+        baseline = st.last_judge_tokens
+
+        src._text = "x" * 800        # 注入内容变长
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(
+            st.last_judge_tokens, baseline + 100,
+            "注入变长只补差值（旧的那份已经在基线里）",
+        )
 
 
 if __name__ == "__main__":

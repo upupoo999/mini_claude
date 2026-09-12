@@ -112,17 +112,57 @@ class ContextAssembler:
         if revision is not None:
             st.sync_revision(revision)
 
-        # ① 分级压缩（可能就地更新 canonical history；摘要 await）
-        msgs = await self._maybe_compress(history, st)
+        # ① 先收集注入项：判定用量要把"本轮注入"算进去。
+        #    各 source 都不看 history，提前收集不影响内容，还能复用到最后注入。
+        items = await self._collect_sources(task, history)
+        injection_tokens = self._estimate_items(items)
 
-        # ② 注入 ContextSource（CLAUDE.md / memory）
-        if self._sources:
-            items = []
-            for src in self._sources:
-                items.extend(await src.collect(task, history))
-            if items:
-                msgs = self._inject(msgs, items)
+        # ② 判定"模型将看到多少 token"：真实基线 + 增量估算（W4-T5）
+        usage, basis = self._judge_tokens(history, st, injection_tokens, revision)
+        st.last_judge_tokens = usage
+        st.last_judge_basis = basis
+
+        # ③ 分级压缩（可能就地更新 canonical history；摘要 await）
+        msgs = await self._maybe_compress(history, st, usage)
+
+        # ④ 记下本轮注入量：下一轮判定靠它区分"新增注入"与"基线里已含的注入"
+        st.last_injection_tokens = injection_tokens
+
+        # ⑤ 注入 ContextSource（CLAUDE.md / memory / skill）
+        if items:
+            msgs = self._inject(msgs, items)
         return msgs
+
+    async def _collect_sources(self, task: str, history: list[Message]) -> list:
+        items: list = []
+        for src in self._sources:
+            items.extend(await src.collect(task, history))
+        return items
+
+    def _estimate_items(self, items) -> int:
+        return sum(self._estimator.estimate(item.text) for item in items)
+
+    def _judge_tokens(
+        self,
+        history: list[Message],
+        st: CompressionState,
+        injection_tokens: int,
+        revision: int | None,
+    ) -> tuple[int, str]:
+        """本轮"模型将看到多少 token"的判定值。
+
+        - 有真实基线且历史没被整体替换 → `真值 + 增量估算`（更准）
+        - 否则 → 纯估算（老行为；本地没有真值时唯一能做的）
+
+        增量的注入部分只算**比基线那次多出来的**：上一轮的注入已经包含在
+        `prompt_tokens` 里了，整份再加一次会让稳定的 CLAUDE.md 每轮虚高一份。
+        """
+        if revision is not None and st.is_baseline_valid(revision=revision):
+            mark = min(st.baseline_mark, len(history))   # 防御：测量点不会越过历史
+            delta_msgs = self._estimator.estimate_messages(history[mark:])
+            delta_inj = max(0, injection_tokens - st.last_injection_tokens)
+            return st.baseline_tokens + delta_msgs + delta_inj, "baseline"
+        return self._estimator.estimate_messages(history) + injection_tokens, "estimate"
 
     def _resolve_state(self, state: CompressionState | None) -> CompressionState:
         st = state or self._default_state
@@ -132,7 +172,7 @@ class ContextAssembler:
     # ── 分级压缩 ──────────────────────────────────────────────
 
     async def _maybe_compress(
-        self, history: list[Message], st: CompressionState
+        self, history: list[Message], st: CompressionState, usage_tokens: int
     ) -> list[Message]:
         system, turns = split_turns(history)
         active = len(turns)
@@ -141,8 +181,9 @@ class ContextAssembler:
             st.accumulated += active - st.turn_base
         st.turn_base = active
 
-        est = self._estimator.estimate_messages(history)
-        ratio = est / self._max_window if self._max_window else 0
+        # 分区判定统一用 _judge_tokens 给出的用量（真实基线优先），
+        # 避免"预警区看估算、触发区看真值"两套口径
+        ratio = usage_tokens / self._max_window if self._max_window else 0
 
         cfg = self._config
         cooldown_ok = (st.accumulated - st.last_compress_at) >= cfg.compress_cooldown
