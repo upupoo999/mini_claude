@@ -70,6 +70,7 @@ class TestCliConfigWiring(unittest.TestCase):
     """入口接线：build_config 从配置文件（而非环境变量）拿模型。"""
 
     def test_build_config_reads_injected_config(self):
+        from mini_claude.config.loader import load_app_config
         from mini_claude.entrypoints.cli import build_config
 
         tmp = Path(tempfile.mkdtemp(prefix="mini-claude-cli-"))
@@ -85,18 +86,18 @@ class TestCliConfigWiring(unittest.TestCase):
         )
         args = types.SimpleNamespace(plan=False, yolo=False, accept_edits=False, dont_ask=False)
         with mock.patch.dict(os.environ, {"MINI_CLAUDE_MODEL": "env-model"}):
-            config, plan_path = build_config(args, paths=paths)
+            config, plan_path = build_config(args, load_app_config(paths=paths))
         self.assertEqual(config.model.name, "wired-model")   # 环境变量不参与
         self.assertIsNone(plan_path)
         self.assertEqual(config.permission_mode, "default")
 
-    def test_build_config_missing_file_raises(self):
-        from mini_claude.entrypoints.cli import build_config
+    def test_load_app_config_missing_file_raises(self):
+        from mini_claude.config.loader import load_app_config
 
         tmp = Path(tempfile.mkdtemp(prefix="mini-claude-cli-"))
-        args = types.SimpleNamespace(plan=False, yolo=False, accept_edits=False, dont_ask=False)
+        paths = StoragePaths(root=tmp / ".mini_claude")
         with self.assertRaises(ConfigError):
-            build_config(args, paths=StoragePaths(root=tmp / ".mini_claude"))
+            load_app_config(paths=paths)
 
     def test_run_cli_reports_config_error_without_traceback(self):
         """配置缺失时给一句人话 + 退出码 1，而不是甩 Python 堆栈。"""

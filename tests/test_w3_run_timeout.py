@@ -121,27 +121,47 @@ class TestTimeoutDefaults(unittest.TestCase):
 
 
 class TestCliTimeoutResolution(unittest.TestCase):
-    """`--timeout` → RunConfig 的映射（不传 = 默认，0 = 不限）。"""
+    """`--timeout` → RunConfig 的映射（不传 = 用配置，0 = 不限）。
 
-    def _args(self, timeout):
+    W4-T8 起默认值来自配置文件 `[agent]`，`AppConfig()` 的默认就是程序默认。
+    """
+
+    def _args(self, timeout, max_turns=None):
         from argparse import Namespace
-        return Namespace(max_turns=50, timeout=timeout)
+        return Namespace(max_turns=max_turns, timeout=timeout)
 
-    def test_not_given_uses_default(self):
+    def _app(self):
+        from mini_claude.config.specs import AppConfig
+        from mini_claude.config.agent import ModelConfig
+        return AppConfig(model=ModelConfig(name="m", api_key="k"))
+
+    def test_not_given_uses_config_default(self):
         from mini_claude.entrypoints.cli import resolve_run_config
-        self.assertEqual(resolve_run_config(self._args(None)).timeout_s, 1800.0)
+        self.assertEqual(resolve_run_config(self._args(None), self._app()).timeout_s, 1800.0)
 
     def test_zero_means_unlimited(self):
         from mini_claude.entrypoints.cli import resolve_run_config
-        self.assertIsNone(resolve_run_config(self._args(0)).timeout_s)
+        self.assertIsNone(resolve_run_config(self._args(0), self._app()).timeout_s)
 
     def test_explicit_value(self):
         from mini_claude.entrypoints.cli import resolve_run_config
-        self.assertEqual(resolve_run_config(self._args(60)).timeout_s, 60.0)
+        self.assertEqual(resolve_run_config(self._args(60), self._app()).timeout_s, 60.0)
 
-    def test_max_turns_preserved(self):
+    def test_max_turns_from_config_when_cli_absent(self):
+        from mini_claude.config.specs import AgentSpec
         from mini_claude.entrypoints.cli import resolve_run_config
-        self.assertEqual(resolve_run_config(self._args(60)).max_turns, 50)
+
+        app = self._app()
+        app.agent = AgentSpec(max_turns=7)
+        self.assertEqual(resolve_run_config(self._args(None), app).max_turns, 7)
+
+    def test_cli_max_turns_overrides_config(self):
+        from mini_claude.config.specs import AgentSpec
+        from mini_claude.entrypoints.cli import resolve_run_config
+
+        app = self._app()
+        app.agent = AgentSpec(max_turns=7)
+        self.assertEqual(resolve_run_config(self._args(60, max_turns=3), app).max_turns, 3)
 
 
 class TestRunLevelTimeout(_LoopCase):

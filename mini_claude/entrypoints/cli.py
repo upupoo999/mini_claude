@@ -21,11 +21,12 @@ from mini_claude.observability.tracing import render_trajectory_from_file
 from mini_claude.session.store import list_sessions
 from mini_claude.runtime.hooks import ProtectDotenvHook
 from mini_claude.config.agent import AgentConfig
-from mini_claude.config.loader import ConfigError, load_app_config
+from mini_claude.config.loader import ConfigError, load_app_config, migration_hint
 from mini_claude.config.migrate import migrate_legacy_root
 from mini_claude.runtime.loop import RunAborted
 from mini_claude.config.paths import StoragePaths
 from mini_claude.config.run import RunConfig
+from mini_claude.config.specs import AppConfig, ContextSpec
 from mini_claude.core.run import Run
 from mini_claude.transport.approval import AutoApproveHandler, CLIApprovalHandler
 from mini_claude.tools.mcp import discover_mcp_config, load_mcp_config
@@ -44,8 +45,9 @@ Options:
   --accept-edits        Auto-approve file edits
   --dont-ask            Auto-deny confirmations (CI)
   --resume [ID]         Resume a REPL session (default id: "repl")
-  --max-turns N         Max agentic turns (default: 50)
+  --max-turns N         Max agentic turns (default: [agent].max_turns, 50)
   --timeout SECONDS     Wall-clock limit for one run (0 = unlimited, default: 1800)
+                        (--max-turns / --timeout 只作用于一次性任务；REPL 用配置文件的值)
   --record              Write run traces (runs/ JSONL + index) — benchmark/eval use
   --trace [RUN_ID]      Render a recorded run; omit RUN_ID to list recent runs
   --sandbox bwrap       Hard sandbox run_shell via bubblewrap (falls back with warning)
@@ -55,7 +57,8 @@ Examples:
   mini-claude "fix the bug"
   mini-claude --yolo "run tests and fix failures"
 
-Model settings come from ~/.mini_claude/config.toml (see `mini-claude config`).
+Settings come from ~/.mini_claude/config.toml — model / [agent] / [context]
+(see `mini-claude config`); 一次性任务的 CLI 参数覆盖配置文件，配置文件覆盖程序默认值。
 """
 
 
@@ -68,7 +71,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--dont-ask", action="store_true")
     parser.add_argument("--resume", nargs="?", const="", default=None,
                         help="Resume a REPL session; optional id, or most recent if empty")
-    parser.add_argument("--max-turns", type=int, default=50)
+    parser.add_argument("--max-turns", type=int, default=None,
+                        help="Max agentic turns (default: [agent].max_turns, 50)")
     parser.add_argument("--timeout", type=float, default=None,
                         help="Wall-clock limit for one run in seconds (0 = unlimited; default: 1800)")
     parser.add_argument("--record", action="store_true", help="record run traces")
@@ -83,7 +87,8 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def resolve_permission_mode(args: argparse.Namespace) -> str:
+def resolve_permission_mode(args: argparse.Namespace, app: AppConfig | None = None) -> str:
+    """权限模式：CLI 开关 > 配置文件 `[agent].permission_mode` > default。"""
     if args.plan:
         return "plan"
     if args.yolo:
@@ -92,6 +97,8 @@ def resolve_permission_mode(args: argparse.Namespace) -> str:
         return "acceptEdits"
     if args.dont_ask:
         return "dontAsk"
+    if app is not None:
+        return app.agent.permission_mode
     return "default"
 
 
@@ -102,39 +109,73 @@ def build_approval(mode: str):
 
 
 def build_config(
-    args: argparse.Namespace, paths: StoragePaths | None = None
+    args: argparse.Namespace, app: AppConfig
 ) -> tuple[AgentConfig, str | None]:
-    """从配置文件组装 AgentConfig。配置缺失/非法 → ConfigError（不静默降级）。"""
-    model_config = load_app_config(paths=paths).model
+    """把 `AppConfig` + CLI 开关组装成 `AgentConfig`（CLI 优先于配置）。
+
+    缺省值链条：CLI 开关 > `[agent]` > 程序默认。
+    """
     plan_path = None
-    system_prompt = DEFAULT_SYSTEM_PROMPT
+    system_prompt = app.agent.system_prompt or DEFAULT_SYSTEM_PROMPT
     if args.plan:
         plan_path = generate_plan_path()
-        system_prompt = DEFAULT_SYSTEM_PROMPT + plan_mode_section(plan_path)
+        system_prompt = system_prompt + plan_mode_section(plan_path)
     return (
         AgentConfig(
-            model=model_config,
+            model=app.model,
             system_prompt=system_prompt,
-            tools=list(DEFAULT_TOOLS),
-            permission_mode=resolve_permission_mode(args),
+            tools=list(app.agent.tools or DEFAULT_TOOLS),
+            permission_mode=resolve_permission_mode(args, app),
         ),
         plan_path,
     )
 
 
-def resolve_run_config(args: argparse.Namespace) -> RunConfig:
-    """从 CLI 参数组装 RunConfig。
+#: `[context]` 字段名 → `RunConfig` 字段名（配置文件的叫法更短）
+CONTEXT_TO_RUN_CONFIG = {
+    "window": "max_context_window",
+    "threshold": "compress_threshold",
+    "force_threshold": "compress_force_threshold",
+    "warn_ratio": "compress_warn_ratio",
+    "turns": "compress_turns",
+    "force_turns": "compress_force_turns",
+    "keep_recent": "keep_recent_turns",
+    "keep_recent_manual": "keep_recent_manual",
+    "keep_recent_force": "keep_recent_force",
+    "cooldown": "compress_cooldown",
+}
 
-    `--timeout` 只在显式给出时覆盖默认值：
-    - 不传       → 用 RunConfig 默认（1800s）
+
+def run_config_from_specs(app: AppConfig) -> RunConfig:
+    """只按配置文件组装 `RunConfig`（REPL 每轮用它）。
+
+    REPL 里不套用 `--max-turns` / `--timeout`（命令行开关只作用于一次性任务，
+    否则"启动 REPL 时顺手带的参数"会静默约束整个会话）。
+    """
+    kwargs = {
+        run_field: getattr(app.context, spec_field)
+        for spec_field, run_field in CONTEXT_TO_RUN_CONFIG.items()
+    }
+    kwargs["max_turns"] = app.agent.max_turns
+    kwargs["timeout_s"] = app.agent.timeout_s
+    return RunConfig(**kwargs)
+
+
+def resolve_run_config(args: argparse.Namespace, app: AppConfig) -> RunConfig:
+    """一次性任务的 RunConfig：配置文件的值 + 显式 CLI 参数覆盖。
+
+    `--max-turns` / `--timeout` 只在显式给出时覆盖：
+    - 不传        → 用 `[agent]` 的值
     - --timeout 0 → 不限（None）
     - --timeout N → N 秒
     """
-    kwargs: dict = {"max_turns": args.max_turns}
+    cfg = run_config_from_specs(app)
+    if args.max_turns is not None:
+        cfg.max_turns = args.max_turns
     timeout = getattr(args, "timeout", None)
     if timeout is not None:
-        kwargs["timeout_s"] = None if timeout <= 0 else float(timeout)
-    return RunConfig(**kwargs)
+        cfg.timeout_s = None if timeout <= 0 else float(timeout)
+    return cfg
 
 
 def resolve_resume(args) -> tuple[str, bool]:
@@ -166,6 +207,10 @@ def run_cli() -> None:
             f"[dim]已从 ~/.mini-claude 迁移：{', '.join(migrated)}（原目录保留）[/dim]"
         )
 
+    hint = migration_hint()
+    if hint:
+        Console().print(f"[yellow]{hint}[/yellow]")
+
     # --trace：只读渲染已记录轨迹，不跑 agent、不连 MCP
     if args.trace is not None:
         rec = JsonlRecorder()
@@ -190,12 +235,13 @@ def run_cli() -> None:
         return
 
     try:
-        config, plan_path = build_config(args)
+        app = load_app_config()
+        config, plan_path = build_config(args, app)
     except ConfigError as e:
         # 配置问题是最常见的启动失败：给一句人话，不要甩堆栈
         Console().print(f"[red]{e}[/red]")
         sys.exit(1)
-    run_config = resolve_run_config(args)
+    repl_run_config = run_config_from_specs(app)   # REPL 每轮用（CLI 开关不参与）
     presenter = RichPresenter(streaming=True)
     # MCP：自动发现 .mini_claude/mcp.json（可选能力，缺失不影响启动）
     mcp_servers = []
@@ -228,7 +274,7 @@ def run_cli() -> None:
         event_sink = MultiSink(presenter, recorder)
     loop = create_agent(
         config=config,
-        run_config=run_config,
+        run_config=repl_run_config,
         approval=build_approval(config.permission_mode),
         presenter=event_sink,
         delta_sink=presenter.render_delta,
@@ -251,7 +297,7 @@ def run_cli() -> None:
                 # --max-turns 只对一次性 CLI 生效（REPL 每轮用默认预算）
                 await loop.run(
                     run, task, config.system_prompt,
-                    run_config=resolve_run_config(args),
+                    run_config=resolve_run_config(args, app),
                 )
                 if args.record:
                     Console().print(f"[dim]trace: {run.run_id}[/dim]")
@@ -260,7 +306,7 @@ def run_cli() -> None:
                 await run_repl(
                     loop, config.system_prompt,
                     session_id=session_id, resume=resume_flag,
-                    show_trace=args.record,
+                    show_trace=args.record, run_config=repl_run_config,
                 )
         finally:
             mgr = getattr(loop, "mcp_manager", None)

@@ -335,5 +335,122 @@ class TestLoadFromDisk(unittest.TestCase):
         self.assertEqual(app.agent.max_turns, RunConfig().max_turns)
 
 
+class TestCliWiring(unittest.IsolatedAsyncioTestCase):
+    """W4-T8：[agent] / [context] 真正生效，且 CLI 参数优先于配置文件。"""
+
+    def _app(self, **overrides):
+        return parse_app_config(minimal(**overrides))
+
+    def _args(self, **kw):
+        from argparse import Namespace
+        base = dict(plan=False, yolo=False, accept_edits=False, dont_ask=False,
+                    max_turns=None, timeout=None)
+        base.update(kw)
+        return Namespace(**base)
+
+    def test_context_段进入_RunConfig(self):
+        from mini_claude.entrypoints.cli import run_config_from_specs
+
+        cfg = run_config_from_specs(self._app(context={"window": 32768, "threshold": 0.5,
+                                                       "keep_recent": 4, "cooldown": 1}))
+        self.assertEqual(cfg.max_context_window, 32768)
+        self.assertEqual(cfg.compress_threshold, 0.5)
+        self.assertEqual(cfg.keep_recent_turns, 4)
+        self.assertEqual(cfg.compress_cooldown, 1)
+
+    def test_agent_段进入_RunConfig(self):
+        from mini_claude.entrypoints.cli import run_config_from_specs
+
+        cfg = run_config_from_specs(self._app(agent={"max_turns": 7, "timeout_s": 42}))
+        self.assertEqual((cfg.max_turns, cfg.timeout_s), (7, 42.0))
+
+    def test_cli_覆盖配置(self):
+        from mini_claude.entrypoints.cli import resolve_run_config
+
+        cfg = resolve_run_config(self._args(max_turns=9, timeout=5),
+                                 self._app(agent={"max_turns": 7, "timeout_s": 42}))
+        self.assertEqual((cfg.max_turns, cfg.timeout_s), (9, 5.0))
+
+    def test_配置_用于_REPL_时不含_CLI_开关(self):
+        """启动 REPL 时顺手带的 --max-turns 不该约束整个会话。"""
+        from mini_claude.entrypoints.cli import run_config_from_specs
+
+        cfg = run_config_from_specs(self._app(agent={"max_turns": 7}))
+        self.assertEqual(cfg.max_turns, 7)
+
+    def test_agent_段进入_AgentConfig(self):
+        from mini_claude.entrypoints.cli import build_config
+
+        config, _ = build_config(
+            self._args(),
+            self._app(agent={"tools": ["read_file"], "system_prompt": "学术助手",
+                             "permission_mode": "plan"}),
+        )
+        self.assertEqual(config.tools, ["read_file"])
+        self.assertEqual(config.system_prompt, "学术助手")
+        self.assertEqual(config.permission_mode, "plan")
+
+    def test_cli_开关覆盖配置的权限模式(self):
+        from mini_claude.entrypoints.cli import build_config
+
+        config, _ = build_config(self._args(yolo=True),
+                                 self._app(agent={"permission_mode": "plan"}))
+        self.assertEqual(config.permission_mode, "bypassPermissions")
+
+    def test_tools_缺省用全量内置工具(self):
+        from mini_claude.entrypoints.cli import DEFAULT_TOOLS, build_config
+
+        config, _ = build_config(self._args(), self._app())
+        self.assertEqual(config.tools, list(DEFAULT_TOOLS))
+
+    async def test_repl_每轮用配置里的_RunConfig(self):
+        """REPL 每轮必须用启动时解析的 [agent]/[context]，而不是 RunConfig() 默认。"""
+        from unittest import mock
+
+        from mini_claude.config.run import RunConfig
+        from mini_claude.entrypoints import repl
+        from mini_claude.session.manager import SessionManager
+
+        seen: list = []
+
+        class FakeLoop:
+            model_name = "mock"
+            permission_mode = "default"
+            _policy = None
+            stats_ledger = None
+            session = SessionManager("")
+
+            async def run(self, run, task, prompt, session=None, run_config=None):
+                seen.append(run_config)
+
+        cfg = RunConfig(max_context_window=32768, compress_threshold=0.5)
+        answers = iter(["做点事", "exit"])
+
+        def fake_input(*_a, **_k):
+            value = next(answers)
+            if value == "exit":
+                raise EOFError
+            return value
+
+        with mock.patch.object(repl, "_HAS_PT", False), \
+             mock.patch.object(repl, "render_logo"), \
+             mock.patch.object(repl, "save_session"), \
+             mock.patch.object(repl, "load_session_data", return_value=None), \
+             mock.patch.object(repl._console, "print"), \
+             mock.patch("builtins.input", side_effect=fake_input):
+            await repl.run_repl(FakeLoop(), "sys", run_config=cfg)
+
+        self.assertEqual(len(seen), 1)
+        self.assertIs(seen[0], cfg)
+        self.assertEqual(seen[0].max_context_window, 32768)
+
+    def test_plan_模式仍拼系统提示(self):
+        from mini_claude.entrypoints.cli import build_config
+
+        config, plan_path = build_config(self._args(plan=True), self._app())
+        self.assertIsNotNone(plan_path)
+        self.assertNotEqual(config.system_prompt, "")
+
+
 if __name__ == "__main__":
     unittest.main()

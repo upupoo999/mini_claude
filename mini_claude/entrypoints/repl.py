@@ -517,6 +517,7 @@ async def run_repl(
     session_id: str = "repl",
     resume: bool = False,
     show_trace: bool = False,
+    run_config: RunConfig | None = None,
 ) -> None:
     model = getattr(loop, "model_name", "?")
     mode = getattr(loop, "permission_mode", "?")
@@ -692,7 +693,10 @@ async def run_repl(
             session = SessionManager(system_prompt, session_id=session_id)
         prev_history = list(session.history) if session is not None else None
         task = asyncio.create_task(loop.run(
-            run, line, plan.current_prompt, session=session, run_config=RunConfig(),
+            run, line, plan.current_prompt, session=session,
+            # 每轮沿用启动时解析好的配置（[agent] / [context]）；CLI 开关不作用于 REPL
+            run_config=run_config or RunConfig(),
+
         ))
         watcher = _InterruptWatcher(task, asyncio.get_running_loop()) if sys.stdin.isatty() else None
         try:
