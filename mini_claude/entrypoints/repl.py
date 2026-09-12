@@ -28,7 +28,7 @@ from mini_claude.entrypoints.plan import PlanState
 from mini_claude.core.run import Run
 from mini_claude.runtime.loop import RunAborted
 from mini_claude.session.manager import SessionManager
-from mini_claude.session.store import list_sessions, load_session, save_session
+from mini_claude.session.store import list_sessions, load_session_data, save_session
 
 try:
     from prompt_toolkit import PromptSession
@@ -293,6 +293,14 @@ def _cmd_status(loop, session, plan, session_id: str = "?") -> None:
     _console.print(f"  tokens    {stats_txt}")
 
 
+def _load_failure_reason(status: str) -> str:
+    """会话读不出来的原因（面向用户，区分损坏与版本不兼容）。"""
+    return {
+        "corrupt": "文件损坏（JSON 解析失败或结构不对）",
+        "unsupported_version": "由更新版本的 mini-claude 写出，本版本读不了",
+    }.get(status, "加载失败")
+
+
 def _cmd_resume(line: str, system_prompt: str):
     """ /resume —— 列出项目会话（按上次打开时间倒排），输入序号进入。
 
@@ -334,15 +342,16 @@ def _cmd_resume(line: str, system_prompt: str):
         return None
 
     sid = sessions[chosen - 1]["id"]
-    msgs = load_session(sid, cwd)
-    if not msgs:
-        _console.print(f"[red]session '{sid}' 加载失败[/red]")
+    data = load_session_data(sid, cwd)
+    if data is None or not data.ok:
+        reason = "文件不存在" if data is None else _load_failure_reason(data.status)
+        _console.print(f"[red]session '{sid}' 无法加载：{reason}[/red]")
         return None
     new_session = SessionManager("", session_id=sid)
-    new_session.restore(msgs)
+    new_session.restore(data.messages)
     if new_session.history and isinstance(new_session.history[0], SystemMessage):
         new_session.history[0] = SystemMessage(content=system_prompt)
-    turns = sum(1 for m in msgs if isinstance(m, UserMessage))
+    turns = sum(1 for m in data.messages if isinstance(m, UserMessage))
     _console.print(f"[green]✓ 已进入会话 {sid} ({turns} 轮)[/green]")
     return (sid, new_session)
 
@@ -572,14 +581,18 @@ async def run_repl(
                 session_id = sessions[0]["id"]
             else:
                 _console.print("[dim]no saved sessions, starting fresh.[/dim]")
-        msgs = load_session(session_id, str(Path.cwd())) if session_id else None
-        if msgs:
+        data = load_session_data(session_id, str(Path.cwd())) if session_id else None
+        if data is not None and data.ok:
             session = SessionManager("", session_id=session_id)
-            session.restore(msgs)
+            session.restore(data.messages)
             if session.history and isinstance(session.history[0], SystemMessage):
                 session.history[0] = SystemMessage(content=system_prompt)
-            turns = sum(1 for m in msgs if isinstance(m, UserMessage))
+            turns = sum(1 for m in data.messages if isinstance(m, UserMessage))
             _console.print(f"[dim]Resumed session '{session_id}' ({turns} 轮)[/dim]")
+        elif data is not None:
+            _console.print(
+                f"[red]session '{session_id}' 无法加载：{_load_failure_reason(data.status)}[/red]"
+            )
         elif session_id:
             _console.print(f"[dim]No saved session '{session_id}', starting fresh.[/dim]")
 

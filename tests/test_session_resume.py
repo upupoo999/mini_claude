@@ -12,7 +12,13 @@ from mini_claude.models.mock import MockModel
 from mini_claude.entrypoints.cli import resolve_resume
 from mini_claude.runtime.loop import AgentLoop
 from mini_claude.session.manager import SessionManager
-from mini_claude.session.store import list_sessions, load_session, save_session
+from mini_claude.session.store import (
+    SESSION_SCHEMA_VERSION,
+    list_sessions,
+    load_session,
+    load_session_data,
+    save_session,
+)
 from mini_claude.tools.builtin import register_builtin_tools
 from mini_claude.tools.executor import ToolExecutor
 from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
@@ -123,8 +129,11 @@ class TestReplResumeCommand(unittest.TestCase):
 
         msgs = [SystemMessage(content="old sys"), UserMessage(content="第一轮")]
         sessions = [{"id": "s-abc", "updated_at": 0, "first_user": "第一轮", "n_turns": 1}]
+        from mini_claude.session.store import SessionData
+
         with mock.patch.object(repl, "list_sessions", return_value=sessions), \
-             mock.patch.object(repl, "load_session", return_value=msgs), \
+             mock.patch.object(repl, "load_session_data",
+                               return_value=SessionData(meta={}, messages=msgs)), \
              mock.patch.object(repl._console, "print"):
             got = repl._cmd_resume("/resume 1", "NEW SYSTEM")
 
@@ -135,6 +144,30 @@ class TestReplResumeCommand(unittest.TestCase):
         # system 换成当前 prompt，用户消息原样恢复
         self.assertEqual(session.history[0].content, "NEW SYSTEM")
         self.assertEqual(session.history[1].content, "第一轮")
+
+    def test_resume_reports_corrupt_reason(self):
+        from mini_claude.entrypoints import repl
+        from mini_claude.session.store import SessionData
+
+        sessions = [{"id": "s-bad", "updated_at": 0, "first_user": "", "n_turns": 0}]
+        with mock.patch.object(repl, "list_sessions", return_value=sessions), \
+             mock.patch.object(repl, "load_session_data",
+                               return_value=SessionData(status="corrupt")), \
+             mock.patch.object(repl._console, "print") as pr:
+            self.assertIsNone(repl._cmd_resume("/resume 1", "sys"))
+        self.assertIn("文件损坏", str(pr.call_args_list))
+
+    def test_resume_reports_unsupported_version(self):
+        from mini_claude.entrypoints import repl
+        from mini_claude.session.store import SessionData
+
+        sessions = [{"id": "s-new", "updated_at": 0, "first_user": "", "n_turns": 0}]
+        with mock.patch.object(repl, "list_sessions", return_value=sessions), \
+             mock.patch.object(repl, "load_session_data",
+                               return_value=SessionData(status="unsupported_version")), \
+             mock.patch.object(repl._console, "print") as pr:
+            self.assertIsNone(repl._cmd_resume("/resume 1", "sys"))
+        self.assertIn("更新版本", str(pr.call_args_list))
 
     def test_resume_bad_index_cancels(self):
         from mini_claude.entrypoints import repl
@@ -182,6 +215,86 @@ class TestSessionStoreMetadata(unittest.TestCase):
         self.assertEqual(sessions[0]["n_messages"], 2)
         self.assertEqual(sessions[0]["n_turns"], 1)   # 只有一条 UserMessage
         self.assertIsNotNone(sessions[0]["updated_at"])
+
+
+class TestSessionFileRobustness(unittest.TestCase):
+    """W4-T3：会话文件带 version；损坏 / 版本不兼容 / 不存在可区分。"""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.paths = StoragePaths(root=self.tmp / "home")
+        self.cwd = str(self.tmp / "workspace")
+        self.session_file = self.paths.sessions_dir(self.cwd) / "s-x.json"
+
+    def _write(self, text: str) -> None:
+        self.session_file.parent.mkdir(parents=True, exist_ok=True)
+        self.session_file.write_text(text, encoding="utf-8")
+
+    def test_saved_file_carries_version(self):
+        import json
+        save_session("s-x", [SystemMessage("s"), UserMessage("hi")],
+                     cwd=self.cwd, paths=self.paths)
+        data = json.loads(self.session_file.read_text())
+        self.assertEqual(data["version"], SESSION_SCHEMA_VERSION)
+
+    def test_missing_file_returns_none(self):
+        self.assertIsNone(load_session_data("s-x", self.cwd, paths=self.paths))
+
+    def test_legacy_file_without_version_still_reads(self):
+        """旧文件（没有 version 字段）按 v1 读，不当作损坏。"""
+        self._write('{"metadata": {"n_turns": 1}, "messages": ['
+                    '{"role": "system", "content": "s"},'
+                    '{"role": "user", "content": "hi"}]}')
+        data = load_session_data("s-x", self.cwd, paths=self.paths)
+        self.assertIsNotNone(data)
+        self.assertTrue(data.ok)
+        self.assertEqual(data.status, "ok")
+        self.assertEqual(len(data.messages), 2)
+        self.assertEqual(data.meta["n_turns"], 1)
+        self.assertEqual(len(load_session("s-x", self.cwd, paths=self.paths)), 2)
+
+    def test_corrupt_file_reports_corrupt(self):
+        self._write("{ broken json")
+        data = load_session_data("s-x", self.cwd, paths=self.paths)
+        self.assertIsNotNone(data)
+        self.assertEqual(data.status, "corrupt")
+        self.assertFalse(data.ok)
+        self.assertIsNone(load_session("s-x", self.cwd, paths=self.paths))
+
+    def test_bad_structure_reports_corrupt(self):
+        self._write('{"version": 1, "messages": {"not": "a list"}}')
+        self.assertEqual(
+            load_session_data("s-x", self.cwd, paths=self.paths).status, "corrupt"
+        )
+
+    def test_unknown_role_reports_corrupt(self):
+        self._write('{"version": 1, "messages": [{"role": "robot", "content": "x"}]}')
+        self.assertEqual(
+            load_session_data("s-x", self.cwd, paths=self.paths).status, "corrupt"
+        )
+
+    def test_future_version_reports_unsupported(self):
+        self._write('{"version": 99, "messages": []}')
+        data = load_session_data("s-x", self.cwd, paths=self.paths)
+        self.assertEqual(data.status, "unsupported_version")
+        self.assertIsNone(load_session("s-x", self.cwd, paths=self.paths))
+
+    def test_last_usage_persisted(self):
+        save_session(
+            "s-x", [SystemMessage("s"), UserMessage("hi")],
+            cwd=self.cwd, paths=self.paths,
+            metadata={"last_usage": {"prompt_tokens": 123, "completion_tokens": 4}},
+        )
+        data = load_session_data("s-x", self.cwd, paths=self.paths)
+        self.assertEqual(data.meta["last_usage"]["prompt_tokens"], 123)
+
+    def test_list_sessions_survives_corrupt_file(self):
+        """单个坏文件不能让 /resume 列表整体失败。"""
+        save_session("s-good", [SystemMessage("s"), UserMessage("ok")],
+                     cwd=self.cwd, paths=self.paths)
+        self._write("{ broken json")
+        ids = [s["id"] for s in list_sessions(self.cwd, paths=self.paths)]
+        self.assertEqual(ids, ["s-good"])
 
 
 if __name__ == "__main__":

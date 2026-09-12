@@ -242,7 +242,7 @@ class TestReplEmptyInput(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(repl, "_HAS_PT", False), \
              mock.patch.object(repl, "render_logo"), \
              mock.patch.object(repl, "save_session"), \
-             mock.patch.object(repl, "load_session", return_value=None), \
+             mock.patch.object(repl, "load_session_data", return_value=None), \
              mock.patch.object(repl._console, "print"), \
              mock.patch("builtins.input", side_effect=fake_input):
             await repl.run_repl(FakeLoop(), "sys")
@@ -289,7 +289,7 @@ class TestReplExitKeys(unittest.IsolatedAsyncioTestCase):
              mock.patch.object(repl, "_stdin_is_tty", return_value=tty), \
              mock.patch.object(repl, "render_logo"), \
              mock.patch.object(repl, "save_session"), \
-             mock.patch.object(repl, "load_session", return_value=None), \
+             mock.patch.object(repl, "load_session_data", return_value=None), \
              mock.patch.object(repl._console, "print"), \
              mock.patch("builtins.input", side_effect=fake_input):
             await repl.run_repl(FakeLoop(), "sys")
@@ -352,7 +352,7 @@ class TestReplSurvivesRunAbort(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(repl, "_HAS_PT", False), \
              mock.patch.object(repl, "render_logo"), \
              mock.patch.object(repl, "save_session") as saved, \
-             mock.patch.object(repl, "load_session", return_value=None), \
+             mock.patch.object(repl, "load_session_data", return_value=None), \
              mock.patch.object(repl._console, "print",
                                side_effect=lambda *a, **k: printed.append(str(a[0]) if a else "")), \
              mock.patch("builtins.input", side_effect=fake_input):

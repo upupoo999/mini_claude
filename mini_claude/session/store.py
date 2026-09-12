@@ -10,12 +10,39 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths, ensure_dir
+from mini_claude.config.paths import (
+    DEFAULT as DEFAULT_PATHS,
+    StoragePaths,
+    ensure_dir,
+    safe_storage_id,
+)
 from mini_claude.core.messages import Message, UserMessage
 from mini_claude.core.serialization import message_from_dict, message_to_dict
+
+#: 会话文件格式版本。缺该字段的旧文件按 v1 处理（向后兼容）。
+SESSION_SCHEMA_VERSION = 1
+
+LoadStatus = Literal["ok", "corrupt", "unsupported_version"]
+
+
+@dataclass(frozen=True)
+class SessionData:
+    """会话文件的读取结果。
+
+    `status` 让调用方区分「不存在」（返回 None）/「损坏」/「版本不兼容」，
+    而不是像旧实现那样一律当作 None → 用户只看到"加载失败"，无从判断原因。
+    """
+    meta: dict[str, Any] = field(default_factory=dict)
+    messages: list[Message] = field(default_factory=list)
+    status: LoadStatus = "ok"
+
+    @property
+    def ok(self) -> bool:
+        return self.status == "ok"
 
 
 def _project_dir(cwd: str, paths: StoragePaths | None = None) -> Path:
@@ -24,7 +51,16 @@ def _project_dir(cwd: str, paths: StoragePaths | None = None) -> Path:
 
 
 # 消息 <-> dict 的实现在 core/serialization.py；此处 re-export 供既有调用方使用。
-__all__ = ["message_to_dict", "message_from_dict", "save_session", "list_sessions", "load_session"]
+__all__ = [
+    "SESSION_SCHEMA_VERSION",
+    "SessionData",
+    "message_to_dict",
+    "message_from_dict",
+    "save_session",
+    "list_sessions",
+    "load_session",
+    "load_session_data",
+]
 
 
 # ─── 持久化 ─────────────────────────────────────────────────
@@ -42,8 +78,10 @@ def save_session(
     metadata 给 /resume 列表用——展示时不加载全部消息，只读元数据。
     """
     d = _project_dir(cwd, paths)
-    path = d / f"{session_id}.json"
-    tmp = d / f".{session_id}.tmp"
+    # 会话 id 会被拼进文件名 → 清洗，防目录穿越（与归档目录同一套规则）
+    name = safe_storage_id(session_id)
+    path = d / f"{name}.json"
+    tmp = d / f".{name}.tmp"
 
     old_meta: dict[str, Any] = {}
     if path.exists():
@@ -63,6 +101,7 @@ def save_session(
             break
 
     data = {
+        "version": SESSION_SCHEMA_VERSION,
         "metadata": meta,
         "messages": [message_to_dict(m) for m in messages],
     }
@@ -99,11 +138,48 @@ def list_sessions(cwd: str, paths: StoragePaths | None = None) -> list[dict[str,
 def load_session(
     session_id: str, cwd: str, paths: StoragePaths | None = None
 ) -> list[Message] | None:
-    path = _project_dir(cwd, paths) / f"{session_id}.json"
+    """兼容入口：只返回消息（失败一律 None）。需要区分原因时用 `load_session_data`。"""
+    data = load_session_data(session_id, cwd, paths)
+    if data is None or not data.ok:
+        return None
+    return data.messages
+
+
+def load_session_data(
+    session_id: str, cwd: str, paths: StoragePaths | None = None
+) -> SessionData | None:
+    """读取会话：返回 `SessionData`；文件不存在返回 None。
+
+    - 缺 `version` → 按 v1 读（旧文件照常可用）
+    - `version` 高于当前支持 → `status="unsupported_version"`（不当作损坏）
+    - JSON 坏了 / 结构不对 / 消息解析失败 → `status="corrupt"`
+    """
+    path = _project_dir(cwd, paths) / f"{safe_storage_id(session_id)}.json"
     if not path.exists():
         return None
     try:
         data = json.loads(path.read_text())
-        return [message_from_dict(m) for m in data.get("messages", [])]
+    except (OSError, ValueError):
+        return SessionData(status="corrupt")
+
+    if not isinstance(data, dict):
+        return SessionData(status="corrupt")
+
+    version = data.get("version", 1)
+    if not isinstance(version, int) or version < 1:
+        return SessionData(status="corrupt")
+    if version > SESSION_SCHEMA_VERSION:
+        return SessionData(status="unsupported_version")
+
+    raw_messages = data.get("messages", [])
+    if not isinstance(raw_messages, list):
+        return SessionData(status="corrupt")
+    try:
+        messages = [message_from_dict(m) for m in raw_messages]
     except Exception:
-        return None
+        return SessionData(status="corrupt")
+
+    meta = data.get("metadata", {})
+    if not isinstance(meta, dict):
+        meta = {}
+    return SessionData(meta=meta, messages=messages, status="ok")
