@@ -18,7 +18,7 @@ from typing import Any
 
 from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths, ensure_dir
 from mini_claude.core.messages import Message
-from mini_claude.session.store import message_from_dict, message_to_dict
+from mini_claude.core.serialization import message_from_dict, message_to_dict
 
 
 class CompactArchiver:

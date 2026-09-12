@@ -1,14 +1,17 @@
-"""W3-T2：切断 tools ↔ context 两条 peer 依赖边。
+"""W3-T2 + W4-T2：切断 tools / context / session 三者的 peer 依赖边。
 
-背景（B3）：`tools/builtin/memory.py` → `context.memory.append_memory`，
-`context/skill_source.py` → `tools.builtin.skill.SkillLibrary`。两条边互为 peer 依赖，
-两边都不能被单独 import / 单独测试，分层变成"看起来分层"。
+背景（B3）三条边：
+1. `tools/builtin/memory.py` → `context.memory.append_memory`
+2. `context/skill_source.py` → `tools.builtin.skill.SkillLibrary`
+3. `context/archiver.py` → `session.store`（消息序列化）→ W4-T2 搬去 `core/serialization.py`
+三条边都是 peer 依赖，两边都不能被单独 import / 单独测试，分层变成"看起来分层"。
 
-解法（design.md 3.2 / 3.3）：
+解法：
 - memory：tools 侧改为注入回调 `MemoryWriter`（工厂必填，上级入口可省 → 省则**不注册**该工具）
 - skill：context 侧只依赖 `SkillCatalog` 协议（实现由 bootstrap 注入）
+- 序列化：下沉 `core/serialization.py`，`context` / `session` 都只依赖 core（W4）
 
-本文件把两条规矩固化：① AST 断言两条边都不存在；② 两侧各自能被独立构造。
+本文件把规矩固化：① AST 断言三条边都不存在；② 两侧各自能被独立构造。
 """
 from __future__ import annotations
 
@@ -60,6 +63,42 @@ class TestDependencyDirection(unittest.TestCase):
 
     def test_context_does_not_import_tools(self):
         self.assertEqual(_hits("context", "tools"), [])
+
+    def test_context_does_not_import_session(self):
+        """W4-T2：归档序列化改走 core，context 不再依赖 session。"""
+        self.assertEqual(_hits("context", "session"), [])
+
+    def test_session_does_not_import_context(self):
+        self.assertEqual(_hits("session", "context"), [])
+
+    def test_session_does_not_import_tools(self):
+        self.assertEqual(_hits("session", "tools"), [])
+
+
+class TestSerializationLivesInCore(unittest.TestCase):
+    """W4-T2：消息序列化的唯一实现在 core；session 只 re-export。"""
+
+    def test_core_roundtrip(self):
+        from mini_claude.core.messages import (
+            AssistantMessage, SystemMessage, ToolCall, ToolMessage, UserMessage,
+        )
+        from mini_claude.core.serialization import message_from_dict, message_to_dict
+
+        cases = [
+            SystemMessage(content="sys"),
+            UserMessage(content="hi"),
+            AssistantMessage(content=None, tool_calls=[ToolCall(id="t1", name="read_file", arguments={"file_path": "a.py"})]),
+            AssistantMessage(content="done"),
+            ToolMessage(tool_call_id="t1", content="文件内容"),
+        ]
+        for m in cases:
+            self.assertEqual(message_to_dict(message_from_dict(message_to_dict(m))), message_to_dict(m))
+
+    def test_session_store_reexports(self):
+        from mini_claude.core.serialization import message_to_dict as core_to_dict
+        from mini_claude.session.store import message_to_dict as store_to_dict
+
+        self.assertIs(store_to_dict, core_to_dict)
 
 
 class TestMemoryWriterInjection(unittest.IsolatedAsyncioTestCase):

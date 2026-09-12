@@ -1,6 +1,9 @@
 """session/store —— JSON 持久化（迁移自旧 services/session/store.py）。
 
 按项目 cwd 的 hash 隔离目录，原子写入（tmp + rename）。
+
+消息 ↔ dict 的序列化在 `core/serialization.py`（W4-T2 搬移），这里只 re-export，
+保证既有 import 路径不破（`context` 已改为直接依赖 core）。
 """
 from __future__ import annotations
 
@@ -11,14 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths, ensure_dir
-from mini_claude.core.messages import (
-    AssistantMessage,
-    Message,
-    SystemMessage,
-    ToolCall,
-    ToolMessage,
-    UserMessage,
-)
+from mini_claude.core.messages import Message, UserMessage
+from mini_claude.core.serialization import message_from_dict, message_to_dict
 
 
 def _project_dir(cwd: str, paths: StoragePaths | None = None) -> Path:
@@ -26,42 +23,8 @@ def _project_dir(cwd: str, paths: StoragePaths | None = None) -> Path:
     return ensure_dir((paths or DEFAULT_PATHS).sessions_dir(cwd))
 
 
-# ─── 消息 <-> dict（持久化专用，与 models/openai.py 的 wire 序列化不同）────
-
-def message_to_dict(m: Message) -> dict[str, Any]:
-    if isinstance(m, SystemMessage):
-        return {"role": "system", "content": m.content}
-    if isinstance(m, UserMessage):
-        return {"role": "user", "content": m.content}
-    if isinstance(m, AssistantMessage):
-        d: dict[str, Any] = {"role": "assistant", "content": m.content}
-        if m.tool_calls:
-            d["tool_calls"] = [
-                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
-                for tc in m.tool_calls
-            ]
-        return d
-    if isinstance(m, ToolMessage):
-        return {"role": "tool", "tool_call_id": m.tool_call_id, "content": m.content}
-    raise ValueError(f"Unknown message type: {type(m)!r}")
-
-
-def message_from_dict(d: dict[str, Any]) -> Message:
-    role = d["role"]
-    if role == "system":
-        return SystemMessage(content=d["content"])
-    if role == "user":
-        return UserMessage(content=d["content"])
-    if role == "assistant":
-        tool_calls = (
-            [ToolCall(id=t["id"], name=t["name"], arguments=t.get("arguments", {})) for t in d.get("tool_calls", [])]
-            if d.get("tool_calls")
-            else None
-        )
-        return AssistantMessage(content=d.get("content"), tool_calls=tool_calls)
-    if role == "tool":
-        return ToolMessage(tool_call_id=d["tool_call_id"], content=d["content"])
-    raise ValueError(f"Unknown role: {role!r}")
+# 消息 <-> dict 的实现在 core/serialization.py；此处 re-export 供既有调用方使用。
+__all__ = ["message_to_dict", "message_from_dict", "save_session", "list_sessions", "load_session"]
 
 
 # ─── 持久化 ─────────────────────────────────────────────────
