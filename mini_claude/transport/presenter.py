@@ -136,7 +136,9 @@ class RichPresenter:
         if self._live is None:
             self._live = Live(
                 "", console=self._console, auto_refresh=False,
-                vertical_overflow="visible",
+                # crop 是安全网：正常情况下 _render_window() 已经把内容裁到屏幕内，
+                # 万一某一行被 Rich 折行撑高，crop 保证它不会溢出到回滚区（B13）
+                vertical_overflow="crop",
             )
             self._live.start()
         self._buffer += delta.text
@@ -146,9 +148,26 @@ class RichPresenter:
         if (not long_output
                 or now - self._last_render >= 0.2
                 or len(self._buffer) - self._last_len >= 500):
-            self._live.update(Text(self._buffer), refresh=True)   # refresh=True 关键
+            self._live.update(Text(self._render_window()), refresh=True)   # refresh=True 关键
             self._last_render = now
             self._last_len = len(self._buffer)
+
+    def _render_window(self) -> str:
+        """只把 buffer 的**最后 N 行**交给 Live（B13 修复）。
+
+        `vertical_overflow="visible"` 时，一旦内容高过终端，Rich 就无法擦除已经滚出
+        可视区的行 → 每一帧都把半成品推进回滚区。离线复现（12 行终端 / 40 行回答）：
+        同一行在回滚区出现 **30 次**，共 465 行垃圾。
+
+        改 `crop` 能止住污染，但画面会**冻在开头**，看不到新文字（实测流式第 16 帧时
+        屏上仍是第 0–11 行）。所以只喂最后 N 行：renderable 永远 ≤ 屏幕高度，
+        既不污染，又能看到最新内容。
+        """
+        height = max(3, self._console.size.height - 1)
+        lines = self._buffer.splitlines()
+        if len(lines) <= height:
+            return self._buffer
+        return "\n".join(lines[-height:])
 
     def _stop_stream(self) -> None:
         """流结束：把已显示区域替换为 rich Markdown 渲染，然后停 Live。"""

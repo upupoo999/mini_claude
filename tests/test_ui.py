@@ -52,6 +52,47 @@ class TestStreamingRender(unittest.TestCase):
         p._stop_stream()   # 没开 Live 也不报错
 
 
+class TestStreamingWindow(unittest.TestCase):
+    """B13 回归：Live 的 renderable 必须永远不高于终端。
+
+    为什么要有这组测试：`vertical_overflow="visible"` 时，一旦内容高过终端，
+    Rich 擦不掉已经滚出可视区的行，每一帧都把半成品推进回滚区。
+    离线复现（12 行终端 / 40 行回答）：同一行在回滚区重复 29–30 次。
+    这里不跑终端模拟器，只锁住"窗口"这个前提条件本身。
+    """
+
+    @staticmethod
+    def _presenter(rows: int) -> RichPresenter:
+        import io
+        from rich.console import Console
+        p = RichPresenter()
+        p._console = Console(file=io.StringIO(), force_terminal=True, width=60,
+                             height=rows, legacy_windows=False, no_color=True)
+        p._tty = True
+        return p
+
+    def test_内容没超屏时原样返回(self):
+        p = self._presenter(rows=12)
+        p._buffer = "\n".join(f"line-{i:03d}" for i in range(5))
+        self.assertEqual(p._render_window(), p._buffer)
+
+    def test_内容超屏时只保留最后N行(self):
+        p = self._presenter(rows=12)
+        p._buffer = "\n".join(f"line-{i:03d}" for i in range(40))
+        win = p._render_window()
+        self.assertLessEqual(len(win.splitlines()), 11, "窗口必须比终端矮 1 行")
+        self.assertTrue(win.startswith("line-029"), "要保留最新的内容，不是开头")
+        self.assertTrue(win.endswith("line-039"))
+
+    def test_live_用_crop_兜底(self):
+        """即使万一被折行撑高，crop 也不会溢出到回滚区。"""
+        from mini_claude.core.protocols import Delta
+        p = self._presenter(rows=12)
+        p.render_delta(Delta(text="hello"))
+        self.assertEqual(p._live.vertical_overflow, "crop")
+        p._stop_stream()
+
+
 class TestModeCommand(unittest.IsolatedAsyncioTestCase):
     async def test_mode_switch(self):
         from mini_claude.entrypoints.repl import _cmd_mode
