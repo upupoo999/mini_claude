@@ -1,0 +1,124 @@
+"""context/plan —— 结构化裁剪的"计划"（W4b-T2）。
+
+拆成"先算计划、再应用"两步，是为了让这一步可以**纯函数**地测：
+`plan_compaction()` 不碰历史、不 await、不写盘、不调模型；
+`apply_compaction()` 只做切片 + 算出边界标记该插在哪。
+
+层级（需求 §5.2 / §5.3）：
+- **L2(a) 工具回合**：`assistant(tool_calls)` + 它全部 `tool` 结果，成对删；
+  跳过 `pinned`（W6 的 todo）与结果不全的回合。
+- **L2(b) 用户轮**：L2(a) 之后仍超水位时，丢最旧的整轮（保留最近 N 轮）。
+
+判据（B+K，需求 §9.1）：从最旧的候选回合开始逐条删，直到
+`usage - freed <= target_tokens`，或候选耗尽（保底是最近 K 个回合）。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from mini_claude.core.messages import Message
+
+from .token_estimator import TokenEstimator
+from .turns import tool_round_spans, turn_spans
+
+
+@dataclass(frozen=True)
+class CompactionPlan:
+    """要删的下标集合，以及给归档 / 日志用的统计。"""
+
+    removed: tuple[int, ...] = ()      # 原始历史的下标（升序）
+    dropped_tool_rounds: int = 0       # 实际删掉的工具回合数（不含被整轮删除覆盖的）
+    dropped_turns: int = 0             # 实际删掉的整轮数
+    freed_tokens: int = 0              # 估算释放量
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.removed
+
+
+def plan_compaction(
+    messages: list[Message],
+    *,
+    usage_tokens: int,
+    target_tokens: int,
+    keep_recent_tool_rounds: int,
+    keep_recent_turns: int,
+    estimator: TokenEstimator,
+    pinned_tools: frozenset[str] = frozenset(),
+    allow_tool_rounds: bool = True,
+) -> CompactionPlan:
+    """算出"删哪些下标"。删不到东西时返回空计划（调用方据此跳过归档 / 记账）。"""
+    _, spans = turn_spans(messages)
+    rounds = tool_round_spans(messages, pinned_tools=pinned_tools)
+
+    removed_rounds: set[int] = set()
+    freed = 0
+
+    # ── L2(a)：工具回合，从最旧开始删到水位 ──
+    if allow_tool_rounds and usage_tokens > target_tokens:
+        keep = max(0, int(keep_recent_tool_rounds))
+        if keep > 0:
+            # 受保护的是"最近 keep 个回合"（按位置算，含 pinned / 不完整的回合）
+            protected_from = (
+                rounds[len(rounds) - keep].start if len(rounds) > keep else 0
+            )
+        else:
+            protected_from = len(messages)   # 0 = 不保底，全部可删
+
+        for r in rounds:
+            if usage_tokens - freed <= target_tokens:
+                break
+            if r.start >= protected_from or not r.complete or r.pinned:
+                continue
+            freed += estimator.estimate_messages(messages[r.start:r.end])
+            removed_rounds.update(range(r.start, r.end))
+
+    # ── L2(b)：还超水位 → 丢最旧的整轮 ──
+    removed_turn_indexes: set[int] = set()
+    dropped_turns = 0
+    if usage_tokens - freed > target_tokens:
+        keep_turns = max(1, int(keep_recent_turns))
+        if len(spans) > keep_turns:
+            kept_from = spans[len(spans) - keep_turns][0]
+            for start, end in spans:
+                if start >= kept_from:
+                    break
+                removed_turn_indexes.update(range(start, end))
+            dropped_turns = sum(1 for s, _ in spans if s < kept_from)
+            # 只把"新删的"计入释放量（L2(a) 已算过的不重复计）
+            fresh = [i for i in sorted(removed_turn_indexes) if i not in removed_rounds]
+            freed += estimator.estimate_messages([messages[i] for i in fresh])
+
+    removed = removed_rounds | removed_turn_indexes
+    if not removed:
+        return CompactionPlan()
+
+    dropped_tool_rounds = sum(
+        1 for r in rounds
+        if r.complete and not r.pinned
+        and all(i in removed for i in range(r.start, r.end))
+        and not any(i in removed_turn_indexes for i in range(r.start, r.end))
+    )
+    return CompactionPlan(
+        removed=tuple(sorted(removed)),
+        dropped_tool_rounds=dropped_tool_rounds,
+        dropped_turns=dropped_turns,
+        freed_tokens=freed,
+    )
+
+
+def apply_compaction(
+    messages: list[Message], plan: CompactionPlan
+) -> tuple[list[Message], int]:
+    """返回 (kept, cut_at)。
+
+    `cut_at` = 最靠前的那个删除点在 kept 里的位置 —— 边界标记插在这里，
+    这样"压缩前 / 压缩后"在历史里就有一条明确的分界线（W4b-T4）。
+    """
+    if plan.is_empty:
+        return list(messages), 0
+    removed = set(plan.removed)
+    first = plan.removed[0]
+    kept = [m for i, m in enumerate(messages) if i not in removed]
+    cut_at = sum(1 for i in range(first) if i not in removed)
+    return kept, cut_at
