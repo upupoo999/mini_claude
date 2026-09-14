@@ -60,7 +60,7 @@ AGENT_KEYS = frozenset(
 CONTEXT_KEYS = frozenset(
     {"window", "threshold", "force_threshold", "warn_ratio", "turns",
      "force_turns", "keep_recent", "keep_recent_manual", "keep_recent_force",
-     "cooldown"}
+     "keep_recent_tool_results", "keep_recent_tool_rounds", "cooldown"}
 )
 
 #: 合法权限模式（与 AgentConfig.permission_mode 一致）
@@ -80,6 +80,8 @@ class ContextSpec:
     keep_recent: int = 15
     keep_recent_manual: int = 8
     keep_recent_force: int = 3
+    keep_recent_tool_results: int = 5
+    keep_recent_tool_rounds: int = 5
     cooldown: int = 10
 
 
@@ -236,6 +238,10 @@ def _parse_context(raw: Any, *, source: str) -> ContextSpec:
         raw, spec.keep_recent_manual, source, "context.keep_recent_manual", minimum=1)
     spec.keep_recent_force = _bounded_int(
         raw, spec.keep_recent_force, source, "context.keep_recent_force", minimum=1)
+    spec.keep_recent_tool_results = _bounded_int(
+        raw, spec.keep_recent_tool_results, source, "context.keep_recent_tool_results", minimum=0)
+    spec.keep_recent_tool_rounds = _bounded_int(
+        raw, spec.keep_recent_tool_rounds, source, "context.keep_recent_tool_rounds", minimum=0)
     spec.cooldown = _bounded_int(raw, spec.cooldown, source, "context.cooldown", minimum=0)
 
     spec.threshold = _ratio(raw, spec.threshold, source, "context.threshold")
@@ -332,5 +338,7 @@ force_turns = 250             # 强制区：累计轮次 ≥
 keep_recent = 15              # 自动压缩保留最近轮数
 keep_recent_manual = 8        # /compact 保留轮数
 keep_recent_force = 3         # 强制压缩保留轮数
+keep_recent_tool_results = 5  # L1：保留最近 N 个可剪工具结果（0 = 全剪）
+keep_recent_tool_rounds = 5   # L2(a)：保留最近 N 个工具回合
 cooldown = 10                 # 压缩后冷却轮数
 '''

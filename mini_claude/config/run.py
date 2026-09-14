@@ -28,6 +28,8 @@ class RunConfig:
     keep_recent_turns: int = 15                # 自动压缩保留最近轮数
     keep_recent_manual: int = 8                # /compact 保留最近轮数
     keep_recent_force: int = 3                 # 强制压缩保留最近轮数
+    keep_recent_tool_results: int = 5          # L1：保留最近 N 个可剪工具结果（W4b）
+    keep_recent_tool_rounds: int = 5           # L2(a)：保留最近 N 个工具回合（W4b）
     compress_cooldown: int = 10                # 压缩后冷却轮数（防频繁压缩）
 
     # 决策：不做 USD 计价（各模型价格不同不可信），只统计 token + 轮数

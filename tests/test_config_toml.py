@@ -127,6 +127,8 @@ class TestParseAppConfig(unittest.TestCase):
             "keep_recent": "keep_recent_turns",
             "keep_recent_manual": "keep_recent_manual",
             "keep_recent_force": "keep_recent_force",
+            "keep_recent_tool_results": "keep_recent_tool_results",
+            "keep_recent_tool_rounds": "keep_recent_tool_rounds",
             "cooldown": "compress_cooldown",
         }
         for spec_field, run_field in mapping.items():

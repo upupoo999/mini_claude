@@ -8,7 +8,14 @@ from mini_claude.config.run import RunConfig
 from mini_claude.config.paths import StoragePaths
 from mini_claude.context.archiver import CompactArchiver
 from mini_claude.context.assembler import ContextAssembler
-from mini_claude.context.compressor import snip_stale_readonly, truncate_oversized_tool_results, window_drop
+from mini_claude.context.compressor import (
+    KEEP_RECENT,
+    SNIP_PLACEHOLDER,
+    clean_tool_outputs,
+    snip_stale_readonly,
+    truncate_oversized_tool_results,
+    window_drop,
+)
 from mini_claude.context.state import CompressionState
 from mini_claude.context.turns import drop_oldest_turns, split_turns
 from mini_claude.core.protocols import ContextItem
@@ -98,7 +105,7 @@ class TestLayer0Fixes(unittest.TestCase):
             ToolMessage(tool_call_id="r0", content="file content"),
         ]
         out = snip_stale_readonly(msgs, keep_recent=0)
-        self.assertIn("snipped", out[1].content)
+        self.assertEqual(out[1].content, SNIP_PLACEHOLDER)
 
 
 # ── 归档 ──────────────────────────────────────────────────────
@@ -493,6 +500,112 @@ class TestHybridJudge(unittest.IsolatedAsyncioTestCase):
             st.last_judge_tokens, baseline + 100,
             "注入变长只补差值（旧的那份已经在基线里）",
         )
+
+
+# ── L1 内容级清理（W4b-T1）────────────────────────────────────
+
+def make_read_rounds(n: int, *, name: str = "read_file") -> list[Message]:
+    """n 个只读工具回合：每个回合 = assistant(tool_call) + tool 结果。"""
+    msgs: list[Message] = []
+    for i in range(n):
+        msgs.append(AssistantMessage(
+            content=None,
+            tool_calls=[ToolCall(id=f"t{i}", name=name, arguments={"file_path": f"f{i}.py"})],
+        ))
+        msgs.append(ToolMessage(tool_call_id=f"t{i}", content=f"content-{i}"))
+    return msgs
+
+
+class TestL1CleanToolOutputs(unittest.TestCase):
+    def test_默认保留数与_RunConfig_一致(self):
+        """防漂移：模块默认值必须等于配置默认值。"""
+        self.assertEqual(KEEP_RECENT, RunConfig().keep_recent_tool_results)
+
+    def test_幂等_第二次无变化(self):
+        msgs = make_read_rounds(8)
+        once, changed1 = clean_tool_outputs(msgs)
+        twice, changed2 = clean_tool_outputs(once)
+        self.assertTrue(changed1)
+        self.assertFalse(changed2)
+        self.assertEqual(once, twice)
+
+    def test_保留最近五个(self):
+        msgs = make_read_rounds(8)
+        out, changed = clean_tool_outputs(msgs)
+        self.assertTrue(changed)
+        snipped = [m.tool_call_id for m in out if isinstance(m, ToolMessage)
+                   and m.content == SNIP_PLACEHOLDER]
+        self.assertEqual(snipped, ["t0", "t1", "t2"])
+        kept = [m.tool_call_id for m in out if isinstance(m, ToolMessage)
+                and m.content.startswith("content-")]
+        self.assertEqual(kept, ["t3", "t4", "t5", "t6", "t7"])
+
+    def test_run_shell_永不剪(self):
+        msgs = make_read_rounds(3, name="run_shell")
+        out, changed = clean_tool_outputs(msgs)
+        self.assertFalse(changed)
+        self.assertEqual(
+            [m.content for m in out if isinstance(m, ToolMessage)],
+            ["content-0", "content-1", "content-2"],
+        )
+
+    def test_超长只读结果被截断且幂等(self):
+        msgs: list[Message] = [
+            AssistantMessage(content=None, tool_calls=[ToolCall(id="t0", name="read_file", arguments={})]),
+            ToolMessage(tool_call_id="t0", content="a" * 30_000),
+        ]
+        out, changed = clean_tool_outputs(msgs)
+        self.assertTrue(changed)
+        self.assertLess(len(out[1].content), 15_000)
+        self.assertIn("truncated", out[1].content)
+        _, changed2 = clean_tool_outputs(out)
+        self.assertFalse(changed2)
+
+    def test_识别旧占位符(self):
+        """老会话里已是旧文案，恢复后不应被反复改写。"""
+        msgs = [
+            AssistantMessage(content=None, tool_calls=[ToolCall(id="t0", name="read_file", arguments={})]),
+            ToolMessage(tool_call_id="t0", content="[Content snipped - re-read if needed]"),
+        ]
+        out, changed = clean_tool_outputs(msgs)
+        self.assertFalse(changed)
+        self.assertEqual(out[1].content, "[Content snipped - re-read if needed]")
+
+    def test_全是非可剪内容时无变化(self):
+        msgs = make_turns(3)
+        out, changed = clean_tool_outputs(msgs)
+        self.assertFalse(changed)
+        self.assertEqual(out, msgs)
+
+
+class TestL1InAssembler(unittest.IsolatedAsyncioTestCase):
+    def make(self, tmp, **kw) -> ContextAssembler:
+        # 大窗口 + 高轮次阈值 → 只跑 L1，不触发结构压缩
+        base = dict(max_context_window=1_000_000, compress_turns=999, compress_force_turns=999)
+        base.update(kw)
+        return ContextAssembler(
+            config=cfg(**base), archiver=CompactArchiver(paths=tmp_paths(tmp))
+        )
+
+    async def test_L1_写回_canonical(self):
+        asm = self.make(tempfile.mkdtemp())
+        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="hi")]
+        msgs.extend(make_read_rounds(8))
+        await asm.assemble(msgs)
+        snipped = [m for m in msgs if isinstance(m, ToolMessage) and m.content == SNIP_PLACEHOLDER]
+        self.assertEqual(len(snipped), 3, "canonical 必须被就地清理（不是只改发送副本）")
+        self.assertEqual(len(asm.archiver.list_archives("session")), 0, "L1 不归档")
+
+    async def test_L1_不动_usage_基线与计数(self):
+        asm = self.make(tempfile.mkdtemp())
+        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="hi")]
+        msgs.extend(make_read_rounds(8))
+        st = CompressionState()
+        st.note_usage(1234, mark=len(msgs), revision=0)
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(st.baseline_tokens, 1234)
+        self.assertEqual(st.baseline_mark, len(msgs))
+        self.assertEqual(len(asm.archiver.list_archives("session")), 0, "没触发结构压缩")
 
 
 if __name__ == "__main__":

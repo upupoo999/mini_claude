@@ -7,7 +7,11 @@ from pathlib import Path
 from mini_claude.config.paths import StoragePaths
 from mini_claude.context.archiver import CompactArchiver
 from mini_claude.context.assembler import ContextAssembler
-from mini_claude.context.compressor import snip_stale_readonly, truncate_oversized_tool_results
+from mini_claude.context.compressor import (
+    SNIP_PLACEHOLDER,
+    snip_stale_readonly,
+    truncate_oversized_tool_results,
+)
 from mini_claude.context.token_estimator import TokenEstimator
 from mini_claude.core.messages import (
     AssistantMessage,
@@ -55,17 +59,17 @@ class TestCompressor(unittest.TestCase):
 
     def test_snip_keeps_recent_and_never_snips_shell(self):
         msgs = self.build_history(n_reads=4)  # 4 次 read，keep_recent=3 → 剪 1 个
-        out = snip_stale_readonly(msgs)
+        out = snip_stale_readonly(msgs, keep_recent=3)
         # run_shell 结果绝不剪
         shell = [m for m in out if m.role == "tool" and m.tool_call_id == "s0"][0]
         self.assertEqual(shell.content, "2 failed, 3 passed")
         # 最旧的 read 被替换为占位符，保留最近 3 个
-        snip_count = sum(1 for m in out if m.role == "tool" and m.content == "[Content snipped - re-read if needed]")
+        snip_count = sum(1 for m in out if m.role == "tool" and m.content == SNIP_PLACEHOLDER)
         self.assertEqual(snip_count, 1)
         kept_reads = [m for m in out if m.role == "tool" and m.tool_call_id.startswith("r") and m.content.startswith("file")]
         self.assertEqual(len(kept_reads), 3)
         # 被剪的是最旧的 r0
-        self.assertIn("r0", [m.tool_call_id for m in out if m.role == "tool" and m.content == "[Content snipped - re-read if needed]"])
+        self.assertIn("r0", [m.tool_call_id for m in out if m.role == "tool" and m.content == SNIP_PLACEHOLDER])
 
     def test_truncate_oversized(self):
         msgs = [ToolMessage(tool_call_id="t0", content="a" * 30000)]

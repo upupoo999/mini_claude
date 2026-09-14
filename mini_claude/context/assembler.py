@@ -21,7 +21,7 @@ from mini_claude.core.protocols import CompressEvent, CompressObserver, ContextS
 logger = logging.getLogger(__name__)
 
 from .archiver import CompactArchiver
-from .compressor import compress, window_drop
+from .compressor import clean_tool_outputs, compress, window_drop
 from .state import CompressionState
 from .token_estimator import TokenEstimator
 from .turns import split_turns
@@ -121,7 +121,16 @@ class ContextAssembler:
         if revision is not None:
             st.sync_revision(revision)
 
-        # ① 先收集注入项：判定用量要把"本轮注入"算进去。
+        # ① L1 内容级清理（每轮无条件，W4b-T1）：截断超长工具结果 + 剪旧只读结果。
+        #    只改内容、不改条数 → 不动 revision / append_count / usage 基线。
+        #    必须在 _judge_tokens 之前，否则"判定值"与"实际发送内容"口径不一致。
+        cleaned, changed = clean_tool_outputs(
+            history, keep_recent=self._config.keep_recent_tool_results
+        )
+        if changed:
+            history[:] = cleaned
+
+        # ② 先收集注入项：判定用量要把"本轮注入"算进去。
         #    各 source 都不看 history，提前收集不影响内容，还能复用到最后注入。
         items = await self._collect_sources(task, history)
         # 上次压缩时观察者攒下的重注入项：本轮**一次性**用掉（读走即清空），
@@ -131,18 +140,18 @@ class ContextAssembler:
             st.pending_injections = []
         injection_tokens = self._estimate_items(items)
 
-        # ② 判定"模型将看到多少 token"：真实基线 + 增量估算（W4-T5）
+        # ③ 判定"模型将看到多少 token"：真实基线 + 增量估算（W4-T5）
         usage, basis = self._judge_tokens(history, st, injection_tokens, revision)
         st.last_judge_tokens = usage
         st.last_judge_basis = basis
 
-        # ③ 分级压缩（可能就地更新 canonical history；摘要 await）
+        # ④ 分级压缩（可能就地更新 canonical history；摘要 await）
         msgs = await self._maybe_compress(history, st, usage)
 
-        # ④ 记下本轮注入量：下一轮判定靠它区分"新增注入"与"基线里已含的注入"
+        # ⑤ 记下本轮注入量：下一轮判定靠它区分"新增注入"与"基线里已含的注入"
         st.last_injection_tokens = injection_tokens
 
-        # ⑤ 注入 ContextSource（CLAUDE.md / memory / skill）
+        # ⑥ 注入 ContextSource（CLAUDE.md / memory / skill）
         if items:
             msgs = self._inject(msgs, items)
         return msgs
