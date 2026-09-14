@@ -574,6 +574,29 @@ class TestL1CleanToolOutputs(unittest.TestCase):
             ["content-0", "content-1", "content-2"],
         )
 
+    def test_保护边界内的结果不剪(self):
+        """B16：`protect_from` 之后（当前用户轮）的结果一律不动。
+
+        10 个回合，结果在下标 1,3,…,19；`protect_from=10` 把后 5 个划进"当前轮"。
+        旧轮候选只剩 t0–t4，再按 keep_recent=2 保留最近 2 个 → 剪掉 t0/t1/t2。
+        """
+        msgs = make_read_rounds(10)
+        out, changed = clean_tool_outputs(msgs, keep_recent=2, protect_from=10)
+        self.assertTrue(changed)
+        snipped = [m.tool_call_id for m in out if isinstance(m, ToolMessage)
+                   and m.content == SNIP_PLACEHOLDER]
+        self.assertEqual(snipped, ["t0", "t1", "t2"])
+        intact = [m.tool_call_id for m in out if isinstance(m, ToolMessage)
+                  and m.content != SNIP_PLACEHOLDER]
+        self.assertEqual(intact, ["t3", "t4", "t5", "t6", "t7", "t8", "t9"],
+                         "t5–t9 属于当前轮，即使超出 keep_recent 也原样保留")
+
+    def test_保护边界覆盖整段历史时不剪(self):
+        msgs = make_read_rounds(6)
+        out, changed = clean_tool_outputs(msgs, keep_recent=1, protect_from=0)
+        self.assertFalse(changed)
+        self.assertEqual(out, msgs)
+
     def test_超长只读结果被截断且幂等(self):
         msgs: list[Message] = [
             AssistantMessage(content=None, tool_calls=[ToolCall(id="t0", name="read_file", arguments={})]),
@@ -612,19 +635,38 @@ class TestL1InAssembler(unittest.IsolatedAsyncioTestCase):
             config=cfg(**base), archiver=CompactArchiver(paths=tmp_paths(tmp))
         )
 
+    @staticmethod
+    def two_turns(n_old: int = 8, n_now: int = 2, *, content_len: int = 0) -> list[Message]:
+        """旧轮有 n_old 个只读回合（可剪），当前轮有 n_now 个（B16：不剪）。"""
+        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="旧问题")]
+        msgs.extend(make_read_rounds(n_old, content_len=content_len))
+        msgs.append(UserMessage(content="新问题"))
+        msgs.extend(make_read_rounds(n_now, start=100, content_len=content_len))
+        return msgs
+
     async def test_L1_写回_canonical(self):
         asm = self.make(tempfile.mkdtemp())
-        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="hi")]
-        msgs.extend(make_read_rounds(8))
+        msgs = self.two_turns()
         await asm.assemble(msgs)
         snipped = [m for m in msgs if isinstance(m, ToolMessage) and m.content == SNIP_PLACEHOLDER]
-        self.assertEqual(len(snipped), 3, "canonical 必须被就地清理（不是只改发送副本）")
+        self.assertEqual(len(snipped), 3, "旧轮的 8 个只读结果里最旧 3 个必须被就地清理")
         self.assertEqual(len(asm.archiver.list_archives("session")), 0, "L1 不归档")
+
+    async def test_当前轮的结果永不被剪(self):
+        """B16：轮内结果 = 活的工作记忆；抹掉它模型只会重读（36 次调用 / 23 个唯一目标的根因）。"""
+        asm = self.make(tempfile.mkdtemp())
+        msgs = self.two_turns(n_old=8, n_now=6)
+        await asm.assemble(msgs)
+        now = [m for m in msgs[-12:] if isinstance(m, ToolMessage)]
+        self.assertEqual(len(now), 6)
+        self.assertTrue(
+            all(m.content != SNIP_PLACEHOLDER for m in now),
+            "当前轮的 6 个结果必须原样保留，即使超过 keep_recent_tool_results=5",
+        )
 
     async def test_L1_不动_usage_基线与计数(self):
         asm = self.make(tempfile.mkdtemp())
-        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="hi")]
-        msgs.extend(make_read_rounds(8))
+        msgs = self.two_turns()
         st = CompressionState()
         st.note_usage(1234, mark=len(msgs), revision=0)
         await asm.assemble(msgs, state=st, revision=0)
@@ -635,8 +677,7 @@ class TestL1InAssembler(unittest.IsolatedAsyncioTestCase):
     async def test_L1_后判定值反映清理后的量(self):
         """口径一致：判定用的 token 数必须是**清理之后**的值，否则会误触发结构压缩。"""
         asm = self.make(tempfile.mkdtemp())
-        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="hi")]
-        msgs.extend(make_read_rounds(8, content_len=2000))
+        msgs = self.two_turns(n_old=8, n_now=2, content_len=2000)
         before = asm._estimator.estimate_messages(list(msgs))
         st = CompressionState()
         await asm.assemble(msgs, state=st, revision=0)

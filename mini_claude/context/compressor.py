@@ -71,12 +71,17 @@ def truncate_oversized_tool_results(
 
 
 def snip_stale_readonly(
-    messages: list[Message], keep_recent: int = KEEP_RECENT
+    messages: list[Message],
+    keep_recent: int = KEEP_RECENT,
+    protect_from: int | None = None,
 ) -> list[Message]:
     """把「最旧的只读文件读取结果」替换为占位符，保留最近 keep_recent 个。
 
     修复：keep_recent=0 时 candidates[-0:] 是全部（-0==0 陷阱），
     改成显式切片；run_shell 永不剪。
+
+    `protect_from`（B16）：下标 ≥ 它的结果属于**当前用户轮**，是"活的工作记忆"，
+    永不剪。理由见 `clean_tool_outputs`。
 
     幂等：已清理过的内容命中 `KNOWN_PLACEHOLDERS`，不会再被选中
     （不新增字段 → 不动会话文件 schema）。
@@ -84,7 +89,8 @@ def snip_stale_readonly(
     name_map = _tool_name_map(messages)
     candidates = [
         i for i, m in enumerate(messages)
-        if isinstance(m, ToolMessage)
+        if (protect_from is None or i < protect_from)
+        and isinstance(m, ToolMessage)
         and name_map.get(m.tool_call_id) in SNIPPABLE_TOOLS
         and m.content not in KNOWN_PLACEHOLDERS
     ]
@@ -119,6 +125,7 @@ def clean_tool_outputs(
     *,
     keep_recent: int = KEEP_RECENT,
     budget: int = MAX_TOOL_RESULT_CHARS,
+    protect_from: int | None = None,
 ) -> tuple[list[Message], bool]:
     """L1：内容级清理。返回 (新列表, 是否有变化)。纯函数，不改入参。
 
@@ -127,11 +134,18 @@ def clean_tool_outputs(
     - 截断后长度必然 `< budget`（`budget - 37`），下一轮不再命中；
     - 剪过的内容命中 `KNOWN_PLACEHOLDERS`，下一轮不再被选中。
 
+    **`protect_from`（B16，2026-09-14 真机发现）**：下标 ≥ 它的结果属于当前用户轮，
+    不参与"剪旧只读"。一个用户轮内可能有几十次工具调用，若按条数只留最近 5 个，
+    模型会看到**自己刚读过的文件变成占位符**，于是重读 → 又挤掉一批 → 再抹 → 再重读。
+    实测「读 `src/` 并总结」：36 次调用 / 23 个唯一目标，31/36 个结果被清空。
+    即 harness 亲手制造了它本该消除的重复读取。
+    所以：**轮内的体积控制交给 L2(a)（按水位、可配摘要），L1 只回收历史轮的素材。**
+
     **不改消息条数、不动 `tool_call_id` 配对** —— 因此不影响 `append_count` /
     `revision` / 真实 usage 基线（W4b 设计 §3.1）。
     """
     out = truncate_oversized_tool_results(messages, budget=budget)
-    out = snip_stale_readonly(out, keep_recent=keep_recent)
+    out = snip_stale_readonly(out, keep_recent=keep_recent, protect_from=protect_from)
     return out, out != messages
 
 

@@ -27,7 +27,7 @@ from .compressor import clean_tool_outputs
 from .plan import CompactionPlan, apply_compaction, boundary_message, plan_compaction
 from .state import CompressionState
 from .token_estimator import TokenEstimator
-from .turns import split_turns
+from .turns import split_turns, turn_spans
 
 # 摘要器签名：输入被压缩的轮次（list[list[Message]]），返回摘要文本
 Summarizer = Callable[[list[list[Message]]], Awaitable[str]]
@@ -154,8 +154,11 @@ class ContextAssembler:
         # ① L1 内容级清理（每轮无条件，W4b-T1）：截断超长工具结果 + 剪旧只读结果。
         #    只改内容、不改条数 → 不动 revision / append_count / usage 基线。
         #    必须在 _judge_tokens 之前，否则"判定值"与"实际发送内容"口径不一致。
+        #    但**当前用户轮的结果不剪**（B16）：那是模型正在用的工作记忆，抹掉会让它重读。
         cleaned, changed = clean_tool_outputs(
-            history, keep_recent=self._config.keep_recent_tool_results
+            history,
+            keep_recent=self._config.keep_recent_tool_results,
+            protect_from=self._current_turn_start(history),
         )
         if changed:
             history[:] = cleaned
@@ -221,6 +224,16 @@ class ContextAssembler:
         st = state or self._default_state
         self._active_state = st
         return st
+
+    @staticmethod
+    def _current_turn_start(history: list[Message]) -> int | None:
+        """当前（最后）用户轮的起始下标；没有轮次时返回 None。见 B16。
+
+        L1 只清理这个下标**之前**的工具结果：轮内是新读到的素材，模型还要用来干活；
+        轮到下一轮时它们才变成"历史素材"，那时回收才安全。
+        """
+        _, spans = turn_spans(history)
+        return spans[-1][0] if spans else None
 
     # ── 分级压缩 ──────────────────────────────────────────────
 
