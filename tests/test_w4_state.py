@@ -70,15 +70,18 @@ class TestCompressionState(unittest.TestCase):
     def test_sync_revision_发现历史替换并重置(self):
         st = CompressionState()
         st.accumulated = 9
+        st.turn_compress_done = True
         st.note_usage(500, mark=3, revision=0)
 
         # 版本没变 → 不动状态
         self.assertFalse(st.sync_revision(0))
         self.assertEqual(st.accumulated, 9)
+        self.assertTrue(st.turn_compress_done, "版本没变就不该重开闸门")
 
         # 版本变了 → 计数归零 + 基线失效（不需要调用方记得手动 reset）
         self.assertTrue(st.sync_revision(1))
         self.assertEqual(st.accumulated, 0)
+        self.assertFalse(st.turn_compress_done, "历史被整体替换 → 允许再压一次")
         self.assertIsNone(st.baseline_tokens)
         # 同版本重复同步是幂等的
         self.assertFalse(st.sync_revision(1))

@@ -520,7 +520,9 @@ class TestHybridJudge(unittest.IsolatedAsyncioTestCase):
 
 # ── L1 内容级清理（W4b-T1）────────────────────────────────────
 
-def make_read_rounds(n: int, *, name: str = "read_file", start: int = 0) -> list[Message]:
+def make_read_rounds(
+    n: int, *, name: str = "read_file", start: int = 0, content_len: int = 0
+) -> list[Message]:
     """n 个只读工具回合：每个回合 = assistant(tool_call) + tool 结果。"""
     msgs: list[Message] = []
     for i in range(start, start + n):
@@ -528,7 +530,7 @@ def make_read_rounds(n: int, *, name: str = "read_file", start: int = 0) -> list
             content=None,
             tool_calls=[ToolCall(id=f"t{i}", name=name, arguments={"file_path": f"f{i}.py"})],
         ))
-        msgs.append(ToolMessage(tool_call_id=f"t{i}", content=f"content-{i}"))
+        msgs.append(ToolMessage(tool_call_id=f"t{i}", content=f"content-{i}" + "x" * content_len))
     return msgs
 
 
@@ -629,6 +631,21 @@ class TestL1InAssembler(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st.baseline_tokens, 1234)
         self.assertEqual(st.baseline_mark, len(msgs))
         self.assertEqual(len(asm.archiver.list_archives("session")), 0, "没触发结构压缩")
+
+    async def test_L1_后判定值反映清理后的量(self):
+        """口径一致：判定用的 token 数必须是**清理之后**的值，否则会误触发结构压缩。"""
+        asm = self.make(tempfile.mkdtemp())
+        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="hi")]
+        msgs.extend(make_read_rounds(8, content_len=2000))
+        before = asm._estimator.estimate_messages(list(msgs))
+        st = CompressionState()
+        await asm.assemble(msgs, state=st, revision=0)
+        after = asm._estimator.estimate_messages(msgs)
+        self.assertLess(after, before, "L1 必须先于判定生效，把历史真的变小")
+        self.assertEqual(
+            st.last_judge_tokens, after + st.last_injection_tokens,
+            "判定值必须等于「清理后的历史 + 本轮注入」",
+        )
 
 
 # ── 记账正确性：空删 / 每轮一次 / pinned（W4b-T3）──────────────
