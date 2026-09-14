@@ -2,6 +2,7 @@
 import unittest
 
 from mini_claude.context.plan import CompactionPlan, apply_compaction, plan_compaction
+from mini_claude.context.plan import boundary_message
 from mini_claude.context.token_estimator import TokenEstimator
 from mini_claude.context.turns import split_turns, tool_round_spans, turn_spans
 from mini_claude.core.messages import (
@@ -227,6 +228,27 @@ class TestApplyCompaction(unittest.TestCase):
                   for tc in m.tool_calls}
         answered = {m.tool_call_id for m in kept if isinstance(m, ToolMessage)}
         self.assertEqual(called, answered)
+
+
+class TestBoundaryMessage(unittest.TestCase):
+    def test_格式稳定可断言(self):
+        m = boundary_message(
+            trigger="trigger", dropped_tool_rounds=6, dropped_turns=2, archive_seq=3
+        )
+        self.assertIsInstance(m, SystemMessage)
+        self.assertRegex(
+            m.content,
+            r"^\[compacted at \d{2}:\d{2}:\d{2} · trigger=trigger · "
+            r"dropped 6 tool rounds / 2 turns · snapshot #3\]$",
+        )
+
+    def test_不含祈使句(self):
+        """标记是陈述事实，不能诱导模型重读（同 SNIP_PLACEHOLDER 的教训）。"""
+        m = boundary_message(
+            trigger="force", dropped_tool_rounds=1, dropped_turns=0, archive_seq=1
+        )
+        self.assertNotIn("re-read", m.content)
+        self.assertNotIn("please", m.content.lower())
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ from mini_claude.context.compressor import (
     truncate_oversized_tool_results,
     window_drop,
 )
+from mini_claude.context.plan import boundary_message
+from mini_claude.core.serialization import message_from_dict, message_to_dict
 from mini_claude.context.state import CompressionState
 from mini_claude.context.turns import drop_oldest_turns, split_turns
 from mini_claude.core.protocols import ContextItem
@@ -178,8 +180,8 @@ class TestAssemblerCompression(unittest.IsolatedAsyncioTestCase):
         out = await asm.assemble(msgs)
         # 归档 1 份
         self.assertEqual(len(asm.archiver.list_archives("session")), 1)
-        # canonical 就地更新：system + 最近 2 轮
-        self.assertEqual(len(msgs), 1 + 2 * 2)
+        # canonical 就地更新：system + 最近 2 轮 + 1 条边界标记（W4b-T4）
+        self.assertEqual(len(msgs), 1 + 2 * 2 + 1)
         # 返回 = canonical（注入无 source）
         self.assertEqual(len(out), len(msgs))
         # 状态重置：累计 = 保留轮数
@@ -217,8 +219,8 @@ class TestAssemblerCompression(unittest.IsolatedAsyncioTestCase):
         out = await asm.force_compress(msgs)   # /compact：keep_recent_manual=8
         self.assertEqual(len(asm.archiver.list_archives("session")), 1)
         # manual keep_recent_manual = 8 → 丢最旧 4 轮，保留最近 8 轮
-        self.assertEqual(len(out), 1 + 8 * 2)
-        self.assertEqual(len(msgs), 1 + 8 * 2)
+        self.assertEqual(len(out), 1 + 8 * 2 + 1)     # +1 边界标记
+        self.assertEqual(len(msgs), 1 + 8 * 2 + 1)
 
     async def test_手动compact没东西可删时不归档(self):
         tmp = tempfile.mkdtemp()
@@ -350,7 +352,7 @@ class TestCompressObserver(unittest.IsolatedAsyncioTestCase):
         st = CompressionState()
 
         out = await asm.assemble(msgs, state=st, revision=0)   # 不应抛错
-        self.assertEqual(len(msgs), 1 + 2 * 2, "压缩照常提交")
+        self.assertEqual(len(msgs), 1 + 2 * 2 + 1, "压缩照常提交（+1 边界标记）")
         self.assertEqual(len(asm.archiver.list_archives("session")), 1)
         self.assertEqual([i.kind for i in st.pending_injections], ["later"])
 
@@ -367,7 +369,7 @@ class TestCompressObserver(unittest.IsolatedAsyncioTestCase):
         st = CompressionState()
         await asm.assemble(msgs, state=st, revision=0)
         self.assertEqual(len(asm.archiver.list_archives("session")), 1)
-        self.assertEqual(len(msgs), 1 + 2 * 2, "照常窗口化")
+        self.assertEqual(len(msgs), 1 + 2 * 2 + 1, "照常窗口化（+1 边界标记）")
 
     async def test_取消摘要不改历史与计数(self):
         """原子性：await 摘要时被取消 → canonical 与计数保持压缩前。"""
@@ -530,6 +532,13 @@ def make_read_rounds(n: int, *, name: str = "read_file", start: int = 0) -> list
     return msgs
 
 
+def read_history(n_rounds: int = 10, *, name: str = "read_file") -> list[Message]:
+    """一个用户轮 + n 个工具回合（W4b 真机场景的形态）。"""
+    msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="读源码并总结")]
+    msgs.extend(make_read_rounds(n_rounds, name=name))
+    return msgs
+
+
 class TestL1CleanToolOutputs(unittest.TestCase):
     def test_默认保留数与_RunConfig_一致(self):
         """防漂移：模块默认值必须等于配置默认值。"""
@@ -633,9 +642,7 @@ class TestBookkeeping(unittest.IsolatedAsyncioTestCase):
         )
 
     def read_history(self, n_rounds: int = 10, *, name: str = "read_file") -> list[Message]:
-        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="读源码并总结")]
-        msgs.extend(make_read_rounds(n_rounds, name=name))
-        return msgs
+        return read_history(n_rounds, name=name)
 
     async def test_空删不归档不记账(self):
         """超了阈值但没有任何可删内容 → 不归档、不重置计数、不失效基线（需求 §5.5）。"""
@@ -737,6 +744,64 @@ class TestBookkeeping(unittest.IsolatedAsyncioTestCase):
             [m.content for m in msgs if isinstance(m, UserMessage)],
             ["仓库里有哪些文件", "读 src 下面的源码并总结"],
         )
+
+
+# ── 压缩边界标记（W4b-T4）────────────────────────────────────
+
+class TestBoundaryMarker(unittest.IsolatedAsyncioTestCase):
+    def make(self, tmp, **kw) -> ContextAssembler:
+        base = dict(max_context_window=32000, compress_turns=999, compress_force_turns=999)
+        base.update(kw)
+        return ContextAssembler(
+            config=cfg(**base), archiver=CompactArchiver(paths=tmp_paths(tmp))
+        )
+
+    @staticmethod
+    def markers(msgs: list[Message]) -> list[int]:
+        return [i for i, m in enumerate(msgs)
+                if isinstance(m, SystemMessage) and "[compacted" in m.content]
+
+    async def test_标记落在最靠前的删除位置(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp)
+        msgs = read_history(10)          # [sys, user, r0..r9]
+        st = CompressionState()
+        st.note_usage(29000, mark=len(msgs), revision=0)
+
+        await asm.assemble(msgs, state=st, revision=0)
+
+        idx = self.markers(msgs)
+        self.assertEqual(idx, [2], "标记插在被删回合开始的位置，而不是历史开头")
+        self.assertEqual(msgs[0].content, "sys", "原来的 system 前缀没被顶掉")
+        marker = msgs[2].content
+        self.assertIn("trigger=trigger", marker)
+        self.assertIn("dropped 5 tool rounds / 0 turns", marker)
+        self.assertIn("snapshot #1", marker)
+
+    async def test_标记能在_序列化后保留(self):
+        m = boundary_message(
+            trigger="force", dropped_tool_rounds=3, dropped_turns=1, archive_seq=2
+        )
+        self.assertEqual(message_from_dict(message_to_dict(m)), m)
+
+    async def test_标记随所在轮一起被删(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp, keep_recent_turns=1)
+        msgs = read_history(10)
+        st = CompressionState()
+        st.note_usage(29000, mark=len(msgs), revision=0)
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(self.markers(msgs), [2])
+
+        # 新的用户轮进来 → 第 1 轮（连同里面的标记）被整轮丢掉
+        msgs.append(UserMessage(content="再来一轮"))
+        msgs.extend(make_read_rounds(3, start=300))
+        st.note_usage(29000, mark=len(msgs), revision=0)
+        await asm.assemble(msgs, state=st, revision=0)
+
+        idx = self.markers(msgs)
+        self.assertEqual(len(idx), 1, "旧标记随轮消失，新标记只有一条")
+        self.assertEqual(idx, [1], "新标记在新的删除位置（system 前缀之后）")
 
 
 if __name__ == "__main__":

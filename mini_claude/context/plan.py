@@ -14,9 +14,10 @@
 """
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 
-from mini_claude.core.messages import Message
+from mini_claude.core.messages import Message, SystemMessage
 
 from .token_estimator import TokenEstimator
 from .turns import tool_round_spans, turn_spans
@@ -132,3 +133,27 @@ def apply_compaction(
     kept = [m for i, m in enumerate(messages) if i not in removed]
     cut_at = sum(1 for i in range(first) if i not in removed)
     return kept, cut_at
+
+
+def boundary_message(
+    *,
+    trigger: str,
+    dropped_tool_rounds: int,
+    dropped_turns: int,
+    archive_seq: int,
+) -> SystemMessage:
+    """压缩边界标记：留在历史里说明"这里发生过一次压缩"（W4b-T4）。
+
+    为什么用 `SystemMessage`：不新增 role → 会话文件 schema 不变，`/resume` 自动带回来，
+    `message_to_dict` / `message_from_dict` 也不用改（对应 Claude 的
+    `SystemCompactBoundaryMessage`，但这里零 schema 代价）。
+
+    文案要求：**陈述句、不含任何指令**。"请重读"这类祈使句会被模型当成请求，
+    真机里正是它诱导了反复重读（见 `compressor.SNIP_PLACEHOLDER` 的注释）。
+    """
+    stamp = time.strftime("%H:%M:%S")
+    return SystemMessage(content=(
+        f"[compacted at {stamp} · trigger={trigger} · "
+        f"dropped {dropped_tool_rounds} tool rounds / {dropped_turns} turns · "
+        f"snapshot #{archive_seq}]"
+    ))

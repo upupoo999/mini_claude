@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 from .archiver import CompactArchiver
 from .compressor import clean_tool_outputs
-from .plan import CompactionPlan, apply_compaction, plan_compaction
+from .plan import CompactionPlan, apply_compaction, boundary_message, plan_compaction
 from .state import CompressionState
 from .token_estimator import TokenEstimator
 from .turns import split_turns
@@ -299,7 +299,16 @@ class ContextAssembler:
             dropped_turns=plan.dropped_turns,
         )
 
-        kept, _cut_at = apply_compaction(history, plan)   # cut_at 供 W4b-T4 插边界标记
+        kept, cut_at = apply_compaction(history, plan)
+        # 边界标记落在"最靠前的删除位置"：历史因此被分成压缩前 / 压缩后两段（W4b-T4）
+        kept = kept[:cut_at] + [
+            boundary_message(
+                trigger=trigger,
+                dropped_tool_rounds=plan.dropped_tool_rounds,
+                dropped_turns=plan.dropped_turns,
+                archive_seq=seq,
+            )
+        ] + kept[cut_at:]
 
         # 只对"被丢掉的整轮"做摘要：工具回合是可重读的噪音，摘要它纯属浪费 token
         if plan.dropped_turns and self._summarizer is not None:
