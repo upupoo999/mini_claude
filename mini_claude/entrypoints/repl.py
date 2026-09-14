@@ -152,8 +152,13 @@ async def handle_repl_command(loop, session, line: str) -> bool:
         if asm is None:
             _console.print("[yellow]no context assembler[/yellow]")
             return True
+        before = len(asm.archiver.list_archives(asm.namespace))
         await asm.force_compress(session.history)
-        _console.print("[dim]compressed (kept recent turns + archived snapshot)[/dim]")
+        # W4b：没删到东西就不会归档 —— 别对用户谎报"已压缩"
+        if len(asm.archiver.list_archives(asm.namespace)) > before:
+            _console.print("[dim]compressed (kept recent turns + archived snapshot)[/dim]")
+        else:
+            _console.print("[dim]nothing to compact[/dim]")
         return True
     if line == "/history":
         if asm is None:

@@ -30,6 +30,7 @@ class CompactionPlan:
     dropped_tool_rounds: int = 0       # 实际删掉的工具回合数（不含被整轮删除覆盖的）
     dropped_turns: int = 0             # 实际删掉的整轮数
     freed_tokens: int = 0              # 估算释放量
+    removed_turn_spans: tuple[tuple[int, int], ...] = ()   # 被删整轮的区间（摘要输入用）
 
     @property
     def is_empty(self) -> bool:
@@ -46,8 +47,14 @@ def plan_compaction(
     estimator: TokenEstimator,
     pinned_tools: frozenset[str] = frozenset(),
     allow_tool_rounds: bool = True,
+    force_turns: bool = False,
 ) -> CompactionPlan:
-    """算出"删哪些下标"。删不到东西时返回空计划（调用方据此跳过归档 / 记账）。"""
+    """算出"删哪些下标"。删不到东西时返回空计划（调用方据此跳过归档 / 记账）。
+
+    `force_turns=True`：不管 token 水位，只要轮数多于 `keep_recent_turns` 就丢旧轮。
+    用于"轮数超限"和手动 `/compact` 这两条**不靠 token** 的触发路径 —— 否则一个
+    由轮数触发的压缩会因为没有越过 token 水位而什么都不做。
+    """
     _, spans = turn_spans(messages)
     rounds = tool_round_spans(messages, pinned_tools=pinned_tools)
 
@@ -75,16 +82,18 @@ def plan_compaction(
 
     # ── L2(b)：还超水位 → 丢最旧的整轮 ──
     removed_turn_indexes: set[int] = set()
+    dropped_spans: list[tuple[int, int]] = []
     dropped_turns = 0
-    if usage_tokens - freed > target_tokens:
+    if usage_tokens - freed > target_tokens or force_turns:
         keep_turns = max(1, int(keep_recent_turns))
         if len(spans) > keep_turns:
             kept_from = spans[len(spans) - keep_turns][0]
             for start, end in spans:
                 if start >= kept_from:
                     break
+                dropped_spans.append((start, end))
                 removed_turn_indexes.update(range(start, end))
-            dropped_turns = sum(1 for s, _ in spans if s < kept_from)
+            dropped_turns = len(dropped_spans)
             # 只把"新删的"计入释放量（L2(a) 已算过的不重复计）
             fresh = [i for i in sorted(removed_turn_indexes) if i not in removed_rounds]
             freed += estimator.estimate_messages([messages[i] for i in fresh])
@@ -104,6 +113,7 @@ def plan_compaction(
         dropped_tool_rounds=dropped_tool_rounds,
         dropped_turns=dropped_turns,
         freed_tokens=freed,
+        removed_turn_spans=tuple(dropped_spans),
     )
 
 

@@ -43,6 +43,7 @@ class ToolCapabilities:
     is_destructive: bool = False     # 破坏性 → 默认 ask
     concurrency_safe: bool = False   # 可并行执行
     timeout_s: float | None = None   # 单次调用超时（None = 不设限；由 executor 强制执行）
+    pinned: bool = False             # 常驻状态：所在"工具回合"不参与压缩（W6 的 todo 用）
 
 
 # ═══════════════════════════════════════════════════════════════

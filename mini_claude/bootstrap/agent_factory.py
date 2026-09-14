@@ -46,11 +46,13 @@ def _build_assembler(
     model: ModelProvider | None = None,
     skill_library: SkillLibrary | None = None,
     compress_observers: list | None = None,
+    registry: ToolRegistry | None = None,
 ) -> ContextAssembler:
     """组装上下文：CLAUDE.md / memory / skill 源 + LLM 摘要器 + 压缩后挂点。"""
     assembler = ContextAssembler(
         config=run_config,
         summarizer=LLMSummarizer(model) if model is not None else None,
+        pinned_tools=_pinned_tool_names(registry),
     )
     assembler.add_source(ClaudeMdSource())            # 持久指令（A：CLAUDE.md）
     assembler.add_source(MemorySource())              # 动态偏好（B：极简 memory）
@@ -59,6 +61,19 @@ def _build_assembler(
     for observer in compress_observers or ():
         assembler.add_compress_observer(observer)     # 压缩后重注入（W6 的 todo 等）
     return assembler
+
+
+def _pinned_tool_names(registry: ToolRegistry | None) -> frozenset[str]:
+    """声明了 `pinned` 的工具名（W4b：常驻状态所在的工具回合免疫压缩）。
+
+    这里只看能力元数据，不判断具体是哪个工具 —— W6 的 todo 只要声明
+    `ToolCapabilities(pinned=True)` 就自动生效，压缩层零改动。
+    """
+    if registry is None:
+        return frozenset()
+    return frozenset(
+        name for name, caps in registry.capabilities().items() if caps.pinned
+    )
 
 
 def create_agent(
@@ -130,7 +145,7 @@ def create_agent(
         run_config=run_config,
         event_sink=event_sink,
         assembler=_build_assembler(
-            run_config, model_provider, skill_library, compress_observers
+            run_config, model_provider, skill_library, compress_observers, registry
         ),
         # 会话级压缩状态：每会话一份（loop 在会话空闲时按需创建）
         state_factory=CompressionState,

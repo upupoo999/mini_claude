@@ -207,7 +207,10 @@ class TestLoopBindsStatePerSession(unittest.IsolatedAsyncioTestCase):
         32k 窗口 + 真实 29k → 0.906 ≥ 0.8；纯估算（小事历史）永远到不了这个水位。
         """
         asm = ContextAssembler(
-            config=RunConfig(max_context_window=32000, compress_turns=999),
+            # keep_recent_turns=1：第二轮组装时历史有 2 轮 → 至少能丢掉 1 轮，
+            # 压缩才有东西可删（W4b 起"空删不归档"）
+            config=RunConfig(max_context_window=32000, compress_turns=999,
+                             keep_recent_turns=1),
             archiver=CompactArchiver(
                 paths=StoragePaths(root=self.tmp / "home"), cwd=self.tmp
             ),
@@ -220,7 +223,8 @@ class TestLoopBindsStatePerSession(unittest.IsolatedAsyncioTestCase):
             approval=AutoApprove(),
             session_factory=SessionManager,
             tool_names=[],
-            run_config=RunConfig(max_context_window=32000, compress_turns=999),
+            run_config=RunConfig(max_context_window=32000, compress_turns=999,
+                                 keep_recent_turns=1),
             assembler=asm,
             state_factory=CompressionState,
         )

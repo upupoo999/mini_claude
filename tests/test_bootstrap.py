@@ -4,13 +4,44 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mini_claude.bootstrap.agent_factory import create_agent
+from mini_claude.bootstrap.agent_factory import (
+    _build_assembler,
+    _pinned_tool_names,
+    create_agent,
+)
 from mini_claude.config.agent import AgentConfig, ModelConfig
 from mini_claude.config.run import RunConfig
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
 from mini_claude.transport.approval import AutoApproveHandler
 from mini_claude.transport.presenter import NullPresenter
+from mini_claude.tools.base import BuiltinTool
+from mini_claude.tools.permissions import ToolCapabilities
+from mini_claude.tools.registry import ToolRegistry
+
+
+class TestPinnedTools(unittest.TestCase):
+    """W4b-T3：`pinned` 能力标志 → 压缩层（context 不认识 tools，只收一组名字）。"""
+
+    def make_registry(self) -> ToolRegistry:
+        reg = ToolRegistry()
+        reg.register(BuiltinTool(
+            name="todo_write", description="", input_schema={},
+            capabilities=ToolCapabilities(pinned=True), _run=None,
+        ))
+        reg.register(BuiltinTool(
+            name="read_file", description="", input_schema={},
+            capabilities=ToolCapabilities(read_only=True), _run=None,
+        ))
+        return reg
+
+    def test_只收集声明了_pinned_的工具(self):
+        self.assertEqual(_pinned_tool_names(self.make_registry()), frozenset({"todo_write"}))
+        self.assertEqual(_pinned_tool_names(None), frozenset())
+
+    def test_装配时传给_assembler(self):
+        asm = _build_assembler(RunConfig(), registry=self.make_registry())
+        self.assertEqual(asm._pinned_tools, frozenset({"todo_write"}))
 
 
 class TestBootstrap(unittest.IsolatedAsyncioTestCase):

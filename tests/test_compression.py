@@ -213,11 +213,20 @@ class TestAssemblerCompression(unittest.IsolatedAsyncioTestCase):
     async def test_manual_force_compress(self):
         tmp = tempfile.mkdtemp()
         asm = self.make(tmp)
-        msgs = make_turns(8)
+        msgs = make_turns(12)
         out = await asm.force_compress(msgs)   # /compact：keep_recent_manual=8
         self.assertEqual(len(asm.archiver.list_archives("session")), 1)
-        # manual keep_recent_manual 默认 8 → 8 轮全保留，不丢（但归档一次）
-        self.assertEqual(len(out), len(msgs))
+        # manual keep_recent_manual = 8 → 丢最旧 4 轮，保留最近 8 轮
+        self.assertEqual(len(out), 1 + 8 * 2)
+        self.assertEqual(len(msgs), 1 + 8 * 2)
+
+    async def test_手动compact没东西可删时不归档(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp)
+        msgs = make_turns(3)                   # 3 轮 < keep_recent_manual=8
+        out = await asm.force_compress(msgs)
+        self.assertEqual(len(asm.archiver.list_archives("session")), 0)
+        self.assertEqual(out, msgs)
 
     async def test_cooling_prevents_rapid_recompress(self):
         tmp = tempfile.mkdtemp()
@@ -328,7 +337,7 @@ class TestCompressObserver(unittest.IsolatedAsyncioTestCase):
         asm.add_compress_observer(rec)
         st = CompressionState()
 
-        await asm.force_compress(make_turns(8), state=st)
+        await asm.force_compress(make_turns(12), state=st)
         self.assertEqual([e.trigger for e in rec.events], ["manual"])
         self.assertTrue(st.pending_injections)
 
@@ -412,14 +421,19 @@ class TestHybridJudge(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.mkdtemp()
         # 32k 窗口 + 真实 prompt 29k → 0.906 ≥ 0.8 触发（纯估算只有几十 token，不会触发）
         asm = self.make(tmp, max_context_window=32000, compress_turns=999)
-        msgs = make_turns(2)
+        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="读源码")]
+        msgs.extend(make_read_rounds(10))
         st = CompressionState()
         st.note_usage(29000, mark=len(msgs), revision=0)
 
         await asm.assemble(msgs, state=st, revision=0)
         self.assertEqual(st.last_judge_basis, "baseline")
         self.assertEqual(st.last_judge_tokens, 29000)
-        self.assertEqual(len(asm.archiver.list_archives("session")), 1)
+        archives = asm.archiver.list_archives("session")
+        self.assertEqual(len(archives), 1)
+        # 水位判据：只删够用的回合（最近 5 个受保护）
+        self.assertEqual(archives[0]["dropped_tool_rounds"], 5)
+        self.assertEqual(archives[0]["dropped_turns"], 0)
 
     async def test_基线失效时退回估算(self):
         tmp = tempfile.mkdtemp()
@@ -504,10 +518,10 @@ class TestHybridJudge(unittest.IsolatedAsyncioTestCase):
 
 # ── L1 内容级清理（W4b-T1）────────────────────────────────────
 
-def make_read_rounds(n: int, *, name: str = "read_file") -> list[Message]:
+def make_read_rounds(n: int, *, name: str = "read_file", start: int = 0) -> list[Message]:
     """n 个只读工具回合：每个回合 = assistant(tool_call) + tool 结果。"""
     msgs: list[Message] = []
-    for i in range(n):
+    for i in range(start, start + n):
         msgs.append(AssistantMessage(
             content=None,
             tool_calls=[ToolCall(id=f"t{i}", name=name, arguments={"file_path": f"f{i}.py"})],
@@ -606,6 +620,123 @@ class TestL1InAssembler(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(st.baseline_tokens, 1234)
         self.assertEqual(st.baseline_mark, len(msgs))
         self.assertEqual(len(asm.archiver.list_archives("session")), 0, "没触发结构压缩")
+
+
+# ── 记账正确性：空删 / 每轮一次 / pinned（W4b-T3）──────────────
+
+class TestBookkeeping(unittest.IsolatedAsyncioTestCase):
+    def make(self, tmp, **kw) -> ContextAssembler:
+        base = dict(max_context_window=32000, compress_turns=999, compress_force_turns=999)
+        base.update(kw)
+        return ContextAssembler(
+            config=cfg(**base), archiver=CompactArchiver(paths=tmp_paths(tmp))
+        )
+
+    def read_history(self, n_rounds: int = 10, *, name: str = "read_file") -> list[Message]:
+        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="读源码并总结")]
+        msgs.extend(make_read_rounds(n_rounds, name=name))
+        return msgs
+
+    async def test_空删不归档不记账(self):
+        """超了阈值但没有任何可删内容 → 不归档、不重置计数、不失效基线（需求 §5.5）。"""
+        asm = self.make(tempfile.mkdtemp())
+        msgs = make_turns(2)          # 纯文本两轮：没有工具回合，也没有旧轮到该丢
+        st = CompressionState()
+        st.note_usage(29000, mark=len(msgs), revision=0)
+
+        out = await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(len(asm.archiver.list_archives("session")), 0)
+        self.assertLess(st.last_compress_at, 0, "压缩计数没提交")
+        self.assertTrue(st.is_baseline_valid(revision=0), "基线没被动过")
+        self.assertEqual(out, msgs)
+
+    async def test_同一用户轮只压一次(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp)
+        msgs = self.read_history(10)
+        st = CompressionState()
+        st.note_usage(29000, mark=len(msgs), revision=0)
+
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(len(asm.archiver.list_archives("session")), 1)
+        self.assertTrue(st.turn_compress_done)
+
+        # 同一轮里又读了几个文件（轮数没变）→ 不再压第二次
+        msgs.extend(make_read_rounds(5, start=100))
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(
+            len(asm.archiver.list_archives("session")), 1, "同一用户轮只压一次"
+        )
+
+    async def test_新的用户轮会重开闸门(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp)
+        msgs = self.read_history(10)
+        st = CompressionState()
+        st.note_usage(29000, mark=len(msgs), revision=0)
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertTrue(st.turn_compress_done)
+
+        msgs.append(UserMessage(content="再来一轮"))
+        msgs.extend(make_read_rounds(10, start=200))
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertFalse(st.turn_compress_done, "新用户轮 → 允许再压一次")
+
+    async def test_pinned_工具回合不被删除(self):
+        tmp = tempfile.mkdtemp()
+        asm = ContextAssembler(
+            config=cfg(max_context_window=32000, compress_turns=999, compress_force_turns=999),
+            archiver=CompactArchiver(paths=tmp_paths(tmp)),
+            pinned_tools={"todo_write"},
+        )
+        msgs = self.read_history(10, name="todo_write")
+        st = CompressionState()
+        st.note_usage(29000, mark=len(msgs), revision=0)
+
+        await asm.assemble(msgs, state=st, revision=0)
+        self.assertEqual(len(asm.archiver.list_archives("session")), 0, "没有可删的回合")
+        kept_ids = [m.tool_call_id for m in msgs if isinstance(m, ToolMessage)]
+        self.assertEqual(len(kept_ids), 10, "todo 回合全部保留")
+
+    async def test_压缩后归档元信息带删除统计(self):
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp)
+        msgs = self.read_history(10)
+        st = CompressionState()
+        st.note_usage(29000, mark=len(msgs), revision=0)
+
+        await asm.assemble(msgs, state=st, revision=0)
+        meta = asm.archiver.list_archives("session")[0]
+        self.assertEqual(meta["trigger"], "trigger")
+        self.assertGreater(meta["dropped_tool_rounds"], 0)
+        self.assertEqual(meta["dropped_turns"], 0)
+
+    async def test_复现真机场景_force_不再空压缩(self):
+        """2 轮 / 几十条 / 32k 窗口：旧实现在这里 `dropped=[]` 却照样写归档、
+        重置计数，模型随后反复重读同一批文件（W4b 的起因场景）。"""
+        tmp = tempfile.mkdtemp()
+        asm = self.make(tmp, max_context_window=32000, compress_force_turns=999,
+                        keep_recent_force=3, keep_recent_tool_rounds=5)
+        msgs: list[Message] = [SystemMessage(content="sys"), UserMessage(content="仓库里有哪些文件")]
+        msgs.extend(make_read_rounds(3))
+        msgs.append(UserMessage(content="读 src 下面的源码并总结"))
+        msgs.extend(make_read_rounds(15, start=10))
+        before = len(msgs)
+        st = CompressionState()
+        st.note_usage(31000, mark=len(msgs), revision=0)      # 31000/32000 > 0.95 → force
+
+        await asm.assemble(msgs, state=st, revision=0)
+
+        archives = asm.archiver.list_archives("session")
+        self.assertEqual(len(archives), 1)
+        self.assertEqual(archives[0]["trigger"], "force")
+        self.assertGreater(archives[0]["dropped_tool_rounds"], 0, "这次真的删掉了东西")
+        self.assertLess(len(msgs), before)
+        # 删的是工具噪音：两条用户消息都还在，对话结构不塌
+        self.assertEqual(
+            [m.content for m in msgs if isinstance(m, UserMessage)],
+            ["仓库里有哪些文件", "读 src 下面的源码并总结"],
+        )
 
 
 if __name__ == "__main__":

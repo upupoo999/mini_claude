@@ -44,6 +44,8 @@ class CompactArchiver:
         *,
         trigger: str,
         seq: int,
+        dropped_tool_rounds: int = 0,
+        dropped_turns: int = 0,
     ) -> Path:
         """压缩前调用：把完整上下文存为全量快照，返回文件路径。"""
         system, turns = _split_for_meta(messages)
@@ -54,6 +56,9 @@ class CompactArchiver:
             "session_id": run_id,
             "turns_count": len(turns),
             "message_count": len(messages),
+            # W4b：本次"真的删了多少"（空删不会归档，所以这里必然 > 0）
+            "dropped_tool_rounds": dropped_tool_rounds,
+            "dropped_turns": dropped_turns,
             "first_user": _first_text(turns),
             "last_user": _last_text(turns),
         }

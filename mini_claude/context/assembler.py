@@ -1,33 +1,46 @@
-"""ContextAssembler —— 每回合组装「模型看到什么」+ 分级压缩。
+"""ContextAssembler —— 每回合组装「模型看到什么」+ 分层压缩（W4b）。
 
-流程：
-  ① 注入：ContextSource.collect()（CLAUDE.md / memory 等）→ system 后
-  ② 分级压缩（基于 canonical history，可能就地更新 canonical）：
-     安全区   token < 0.6 且轮次未超            → 不动
-     预警区   token 0.6~0.8                      → Layer 0 裁剪（只改副本，免费）
-     触发区   token ≥0.8 或活跃轮次≥120         → Layer 1：归档快照 + 窗口化 + 摘要（可选）
-     强制区   token >0.95 或累计轮次≥250        → Layer 2：更激进（留3轮）+ 重置累计
-  ③ 冷却：压缩后 compress_cooldown 轮内不触发（强制区除外）
+流程（每次模型调用前跑一次 `assemble`）：
+  ① L1 内容级清理（免费 / 每轮 / 幂等 / 写回 canonical）：
+     超长工具结果截断 + 旧只读结果换占位符；不改条数 → 不动计数与 usage 基线
+  ② 注入：ContextSource.collect()（CLAUDE.md / memory / skill、以及上次压缩后的待注入项）
+  ③ 判定：真实 usage 基线 + 增量估算 → ratio（口径与"实际发送内容"一致）
+  ④ 结构化压缩（**只有真删到东西**才归档 / 记账 / 失效基线）：
+       ratio ≥ 0.8 且冷却满足（或活跃轮次超限）→ L2(a) 工具回合按水位裁剪
+                                                →（仍超水位）→ L2(b) 丢整轮 + 摘要
+       ratio > 0.95（或累计轮次超限）        → 同上，但保留更少的轮
+  ⑤ 每个用户轮最多做一次结构化压缩（`turn_compress_done`）；L1 不受此限
 """
 from __future__ import annotations
 
 import logging
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterable
 
 from mini_claude.config.run import RunConfig
-from mini_claude.core.messages import Message, SystemMessage
+from mini_claude.core.messages import Message, SystemMessage, UserMessage
 from mini_claude.core.protocols import CompressEvent, CompressObserver, ContextSource
 
 logger = logging.getLogger(__name__)
 
 from .archiver import CompactArchiver
-from .compressor import clean_tool_outputs, compress, window_drop
+from .compressor import clean_tool_outputs
+from .plan import CompactionPlan, apply_compaction, plan_compaction
 from .state import CompressionState
 from .token_estimator import TokenEstimator
 from .turns import split_turns
 
 # 摘要器签名：输入被压缩的轮次（list[list[Message]]），返回摘要文本
 Summarizer = Callable[[list[list[Message]]], Awaitable[str]]
+
+
+def _group_as_turns(messages: list[Message]) -> list[list[Message]]:
+    """把扁平消息按 UserMessage 边界重新分组（摘要器的入参形状）。"""
+    out: list[list[Message]] = []
+    for m in messages:
+        if not out or isinstance(m, UserMessage):
+            out.append([])
+        out[-1].append(m)
+    return out
 
 
 class ContextAssembler:
@@ -40,6 +53,7 @@ class ContextAssembler:
         archiver: CompactArchiver | None = None,
         summarizer: Summarizer | None = None,
         namespace: str = "session",
+        pinned_tools: Iterable[str] = (),
     ):
         self._config = config or RunConfig()
         # 兼容旧参数：显式 max_window/threshold 覆盖 config
@@ -50,6 +64,9 @@ class ContextAssembler:
         self._archiver = archiver or CompactArchiver()
         self._summarizer = summarizer
         self._namespace = namespace
+        # 常驻状态的工具名（W6 的 todo）：它们所在的工具回合不参与压缩。
+        # context 不认识 tools —— 这里收到的只是一组名字（装配层负责收集）。
+        self._pinned_tools = frozenset(pinned_tools)
 
         # 压缩状态：正常情况下由 loop 按会话注入（state=...）；
         # 这个默认实例只服务"没接线的调用方"（旧测试 / 一次性组装）。
@@ -97,9 +114,22 @@ class ContextAssembler:
         state: CompressionState | None = None,
     ) -> list[Message]:
         """手动 /compact：走同一分级压缩，但保留更少轮（keep_recent_manual）+ 重置累计。"""
+        # 手动是显式意图 → 不看阈值；但**空删同样不归档**（W4b 需求 §5.5）
         keep = keep_recent or self._config.keep_recent_manual
         st = self._resolve_state(state)
-        return await self._do_compress(history, st, keep_recent=keep, trigger="manual")
+        plan = plan_compaction(
+            history,
+            usage_tokens=self._estimator.estimate_messages(history),
+            target_tokens=int(self._config.compress_warn_ratio * self._max_window),
+            keep_recent_tool_rounds=self._config.keep_recent_tool_rounds,
+            keep_recent_turns=keep,
+            estimator=self._estimator,
+            pinned_tools=self._pinned_tools,
+            force_turns=True,          # 手动 = 显式意图：不靠 token 水位
+        )
+        if plan.is_empty:
+            return history
+        return await self._do_compress(history, st, plan, trigger="manual")
 
     def reset_state(self) -> None:
         """重置压缩状态（保留给旧调用方；正常情况下由 revision 机制自动处理）。"""
@@ -197,56 +227,91 @@ class ContextAssembler:
     async def _maybe_compress(
         self, history: list[Message], st: CompressionState, usage_tokens: int
     ) -> list[Message]:
-        system, turns = split_turns(history)
+        _, turns = split_turns(history)
         active = len(turns)
-        # 累计轮次更新（活跃轮数变化量；历史被替换/回滚时基线跟随）
         if active > st.turn_base:
+            # 累计轮次按变化量累加；同时这是"新的用户轮" —— 重开每轮一次的闸门
             st.accumulated += active - st.turn_base
+            st.turn_compress_done = False
         st.turn_base = active
 
-        # 分区判定统一用 _judge_tokens 给出的用量（真实基线优先），
-        # 避免"预警区看估算、触发区看真值"两套口径
-        ratio = usage_tokens / self._max_window if self._max_window else 0
-
         cfg = self._config
-        cooldown_ok = (st.accumulated - st.last_compress_at) >= cfg.compress_cooldown
+        if st.turn_compress_done:
+            # 本轮已经压过一次结构（L1 每轮照跑）：再压只会反复归档 / 反复摘要
+            return history
 
-        if ratio > cfg.compress_force_threshold or st.accumulated >= cfg.compress_force_turns:
-            return await self._do_compress(history, st, keep_recent=cfg.keep_recent_force,
-                                           trigger="force")
-        if cooldown_ok and (ratio >= self._threshold or active >= cfg.compress_turns):
-            return await self._do_compress(history, st, keep_recent=cfg.keep_recent_turns,
-                                           trigger="trigger")
-        if ratio >= cfg.compress_warn_ratio:
-            # 预警区：Layer 0 裁剪（只改副本，canonical 不动）
-            return compress(history)
-        return history
+        # 判定口径统一用 _judge_tokens 给出的用量（真实基线优先）
+        ratio = usage_tokens / self._max_window if self._max_window else 0
+        cooldown_ok = (st.accumulated - st.last_compress_at) >= cfg.compress_cooldown
+        force = (ratio > cfg.compress_force_threshold
+                 or st.accumulated >= cfg.compress_force_turns)
+        trigger = cooldown_ok and (
+            ratio >= self._threshold or active >= cfg.compress_turns
+        )
+        if not (force or trigger):
+            return history
+
+        plan = plan_compaction(
+            history,
+            usage_tokens=usage_tokens,
+            target_tokens=int(cfg.compress_warn_ratio * self._max_window),
+            keep_recent_tool_rounds=cfg.keep_recent_tool_rounds,
+            keep_recent_turns=cfg.keep_recent_force if force else cfg.keep_recent_turns,
+            estimator=self._estimator,
+            pinned_tools=self._pinned_tools,
+            # 只有真超了预警线才动"轮内工具回合"；否则（例如轮数超限）只丢整轮
+            allow_tool_rounds=ratio >= cfg.compress_warn_ratio,
+            # 轮数超限这条路径不看 token 水位（否则轮数触发会因为水位不够而空转）
+            force_turns=(
+                active >= cfg.compress_turns
+                or st.accumulated >= cfg.compress_force_turns
+            ),
+        )
+        if plan.is_empty:
+            # 空删：不归档、不重置计数、不失效基线（W4b 需求 §5.5）
+            return history
+        return await self._do_compress(
+            history, st, plan, trigger="force" if force else "trigger"
+        )
 
     async def _do_compress(
         self,
         history: list[Message],
         st: CompressionState,
+        plan: CompactionPlan,
         *,
-        keep_recent: int,
         trigger: str,
     ) -> list[Message]:
-        """Layer 1/2：归档快照 → 窗口化 → 摘要（可选）→ 就地更新 canonical。
+        """提交一次结构性压缩：归档快照 → 摘要（可选）→ 就地更新 canonical + 记账。
 
         原子性是相对于 canonical history 与压缩计数而言（W4-T6）：
         写法固定为「先落盘 → 再 await 摘要 → 最后一步才改内存」。
         因此摘要阶段的取消/异常都会在改动之前退出：历史与计数保持压缩前的样子，
         只多留一份未使用的归档快照（它是压缩前的完整备份，留着无害且便于排查）。
         **不要把 `history[:] = kept` 或计数重置提到 await 之前。**
+
+        只有 `plan` 真的删了东西才会走到这里（空删在 `_maybe_compress` 就返回了）。
         """
         seq = self._archiver.latest_seq(self._namespace) + 1
-        self._archiver.snapshot(self._namespace, history, trigger=trigger, seq=seq)
+        self._archiver.snapshot(
+            self._namespace, history, trigger=trigger, seq=seq,
+            dropped_tool_rounds=plan.dropped_tool_rounds,
+            dropped_turns=plan.dropped_turns,
+        )
 
-        kept, dropped = window_drop(history, keep_recent=keep_recent)
-        if dropped and self._summarizer is not None:
+        kept, _cut_at = apply_compaction(history, plan)   # cut_at 供 W4b-T4 插边界标记
+
+        # 只对"被丢掉的整轮"做摘要：工具回合是可重读的噪音，摘要它纯属浪费 token
+        if plan.dropped_turns and self._summarizer is not None:
+            dropped_messages = [
+                history[i]
+                for start, end in plan.removed_turn_spans
+                for i in range(start, end)
+            ]
             try:
-                summary = await self._summarizer(dropped)
+                summary = await self._summarizer(_group_as_turns(dropped_messages))
             except Exception as e:
-                # 摘要失败/超时 → 跳过摘要（只归档 + 窗口化），Run 不中断（§7）。
+                # 摘要失败/超时 → 跳过摘要（只丢不摘），Run 不中断（§7）。
                 # CancelledError 是 BaseException，不会被这里吞掉 —— 取消必须传播。
                 logger.warning("summarizer failed, compressing without summary: %s", e)
                 summary = ""
@@ -261,24 +326,26 @@ class ContextAssembler:
         st.turn_base = len(turns)
         st.accumulated = len(turns)
         st.last_compress_at = st.accumulated
+        st.turn_compress_done = True
         # 历史刚被裁短 → 旧基线的测量对象已不存在，下一次模型响应会重新建立
         st.invalidate_baseline()
 
         # 压缩已提交，这时才通知观察者；它返回的注入项下一轮用一次（W4-T6）
-        await self._notify_compress(st, trigger, dropped=dropped, kept=kept)
+        await self._notify_compress(
+            st, trigger, dropped_turns=plan.dropped_turns, kept_turns=len(turns)
+        )
         return kept
 
     async def _notify_compress(
-        self, st: CompressionState, trigger: str, *, dropped: list, kept: list[Message]
+        self, st: CompressionState, trigger: str, *, dropped_turns: int, kept_turns: int
     ) -> None:
         """串行通知压缩观察者；返回项存入 pending，抛错只告警（CompressObserver 契约）。"""
         if not self._compress_observers:
             return
-        _, kept_turns = split_turns(kept)
         event = CompressEvent(
             trigger=trigger,
-            dropped_turns=len(dropped),
-            kept_turns=len(kept_turns),
+            dropped_turns=dropped_turns,
+            kept_turns=kept_turns,
         )
         for obs in self._compress_observers:
             try:

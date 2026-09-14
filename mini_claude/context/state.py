@@ -45,6 +45,11 @@ class CompressionState:
     # ── 压缩后待注入 ──
     pending_injections: list[ContextItem] = field(default_factory=list)
 
+    # ── 每用户轮只做一次结构性压缩（W4b-T3）──
+    # 为什么需要：force 档不受冷却约束，而"上下文本来就超窗"时每多一次工具调用
+    # 都会再次触发；没有这道闸就会反复归档 / 反复摘要。L1（内容级清理）不受它影响。
+    turn_compress_done: bool = False
+
     # ── 判定可观测（W4-T5：诊断 / 测试 / 将来的 /stats）──
     last_judge_tokens: int = 0        # 本轮判定用的 token 数
     last_judge_basis: str = "estimate"  # 判定依据：baseline（真值）或 estimate
@@ -83,6 +88,7 @@ class CompressionState:
         self.turn_base = 0
         self.accumulated = 0
         self.last_compress_at = _NEVER
+        self.turn_compress_done = False
         self.invalidate_baseline()
 
     def sync_revision(self, revision: int) -> bool:
