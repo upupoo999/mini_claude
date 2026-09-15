@@ -20,6 +20,7 @@ from mini_claude.config.run import RunConfig
 from mini_claude.core.events import (
     Event,
     ModelCallCompleted,
+    ModelCallRetried,
     ModelCallStarted,
     RunCompleted,
     RunStarted,
@@ -87,6 +88,9 @@ class AgentLoop:
         self._event_sink = event_sink
         self._delta_sink = delta_sink
         self.session: SessionView | None = None  # 最近一次运行的会话（测试/观察用）
+        # 重试计数（进程内累计，`/stats` 读它）。
+        # 为什么不放 RunState：它每次 run 内部创建、run 结束即丢，/stats 够不着。
+        self.retry_count = 0
         # 运行级超时的可暂停期限（审批等待不计入墙钟，见 _DeadlineGuard）
         self._deadline = _DeadlineGuard()
 
@@ -113,6 +117,28 @@ class AgentLoop:
     def _emit(self, event: Event) -> None:
         if self._event_sink:
             self._event_sink(event)
+
+    def _bind_retry_reporter(self, run_id: str) -> None:
+        """把「重试上报」接到本次 run 上（模型没包重试装饰器时静默跳过）。
+
+        每次 run 都重新绑定：`run_id` 只有运行时才知道，而上报要写进事件与轨迹。
+        """
+        bind = getattr(self._model, "bind_retry_reporter", None)
+        if bind is None:
+            return
+
+        def report(info) -> None:
+            self.retry_count += 1
+            self._emit(ModelCallRetried(
+                run_id=run_id,
+                attempt=info.attempt,
+                max_attempts=info.max_attempts,
+                delay_s=info.delay_s,
+                category=info.category,
+                status_code=info.status_code,
+            ))
+
+        bind(report)
 
     # ── 主循环 ──────────────────────────────────────────────
 
@@ -155,6 +181,7 @@ class AgentLoop:
         limit = effective_config.timeout_s
 
         self._emit(RunStarted(run_id=run.run_id, task=task, cwd=str(run.cwd)))
+        self._bind_retry_reporter(run.run_id)
 
         try:
             if limit is not None and limit > 0:

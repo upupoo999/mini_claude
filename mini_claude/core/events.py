@@ -57,6 +57,20 @@ class ModelCallCompleted(Event):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ModelCallRetried(Event):
+    """模型调用失败后即将重试（退避等待开始前）。
+
+    落盘后 `--trace` 能回答「这次会话重试了几次、每次等多久、为什么」；
+    `loop.retry_count` 是同一事实的计数器（`/stats` 读它）。
+    """
+    attempt: int                    # 第几次重试（1-based，不含首发）
+    max_attempts: int
+    delay_s: float                  # 这次会等多久
+    category: str                   # network / rate_limit
+    status_code: int | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class ToolCallStarted(Event):
     """工具调用开始（执行前）。"""
     call_id: str

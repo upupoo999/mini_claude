@@ -20,6 +20,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from mini_claude.core.errors import ModelCallError
 from mini_claude.core.messages import SystemMessage, UserMessage
 from mini_claude.config.run import RunConfig
 from mini_claude.transport.approval import terminal_interrupt
@@ -463,6 +464,9 @@ def _cmd_stats(loop) -> bool:
         _console.print(f"  cached     {s['cached_tokens']:>8} tokens saved（不计入 total）")
     if s["models"]:
         _console.print("  models     " + ", ".join(f"{m}×{c}" for m, c in s["models"].items()))
+    # 重试计数来自 loop（进程内累计）：0 也打出来 —— 用户才分得清"没重试"和"没接线"
+    retries = getattr(loop, "retry_count", 0)
+    _console.print(f"  retries    {retries:>8} 次（模型调用自动重试）")
     return True
 
 
@@ -719,6 +723,11 @@ async def run_repl(
             # 保护性中止（轮数/ token 预算、运行级超时）：不是错误，回提示符。
             # 历史已由 loop._repair_history 补齐配对 → 下面照常落盘，下一轮可接着聊。
             _console.print(f"[dim]⏹ 本次运行已中止：{e}（历史已保留，可直接接着说下一步）[/dim]")
+        except ModelCallError:
+            # 模型调用失败（重试耗尽 / 不可重试的配置错）：loop 已把 Run 标成 FAILED、
+            # Presenter 也渲染了原因文案，这里只负责"REPL 不退出"。
+            # 历史配对已补齐（loop._repair_history）→ 用户可以直接说下一句。
+            _console.print("[dim]⚠ 本次请求失败（历史已保留，可直接重试或换个说法）[/dim]")
         finally:
             if watcher is not None:
                 watcher.stop()

@@ -18,9 +18,11 @@ from rich.text import Text
 
 from mini_claude.core.protocols import Delta
 from mini_claude.core.run import RunStatus
+from mini_claude.core.errors import CATEGORY_LABELS
 from mini_claude.core.events import (
     Event,
     ModelCallCompleted,
+    ModelCallRetried,
     RunCompleted,
     RunStarted,
     ToolCallCompleted,
@@ -66,6 +68,20 @@ def _preview(result: str, max_lines: int = 10, max_chars: int = 300) -> str:
     if len(result) > max_chars:
         return result[:max_chars] + " ..."
     return result
+
+
+def _retry_text(event: ModelCallRetried) -> str:
+    """重试行：`⟳ 限流(429)，4.2s 后重试（第 2/3 次）`。
+
+    "第 N/M 次"按**总尝试次数**说（首发算第 1 次），用户数得清还剩几次机会。
+    """
+    label = CATEGORY_LABELS.get(event.category, event.category)
+    if event.status_code is not None:
+        label += f"({event.status_code})"
+    return (
+        f"{label}，{event.delay_s:.1f}s 后重试"
+        f"（第 {event.attempt + 1}/{event.max_attempts + 1} 次）"
+    )
 
 
 class Presenter(Protocol):
@@ -190,6 +206,9 @@ class RichPresenter:
                 self._stop_stream()
             elif event.content:
                 self._console.print(Markdown(event.content))
+        elif isinstance(event, ModelCallRetried):
+            self._stop_stream()   # 与工具行同一防御：别让 Live 与提示行打架
+            self._console.print(f"  [yellow]⟳[/yellow] [yellow]{_retry_text(event)}[/yellow]")
         elif isinstance(event, ToolCallStarted):
             self._stop_stream()   # 防御：工具卡片前确保流已收尾
             self._starts[event.call_id] = event.timestamp
