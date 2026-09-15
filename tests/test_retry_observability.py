@@ -18,7 +18,7 @@ from mini_claude.config.paths import StoragePaths
 from mini_claude.config.run import RunConfig
 from mini_claude.core.errors import NetworkModelError, RateLimitedModelError
 from mini_claude.core.events import ModelCallRetried, RunCompleted
-from mini_claude.core.protocols import ModelResponse, Usage
+from mini_claude.core.protocols import Delta, ModelResponse, Usage
 from mini_claude.core.run import Run, RunStatus
 from mini_claude.models.mock import MockModel
 from mini_claude.models.retry import RetryingModelProvider
@@ -30,6 +30,7 @@ from mini_claude.tools.executor import ToolExecutor
 from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
 from mini_claude.tools.registry import ToolRegistry
 from mini_claude.transport.presenter import RichPresenter, _retry_text
+from mini_claude.transport.screen import Screen
 
 CAPS = {"read_file": ToolCapabilities(read_only=True, plan_safe=True)}
 TOOL_NAMES = ["read_file"]
@@ -71,15 +72,14 @@ class TestRetryEvent(unittest.TestCase):
 
 
 class TestPresenterLine(unittest.TestCase):
-    def _presenter(self) -> RichPresenter:
-        p = RichPresenter()
+    def _presenter(self, *, interactive: bool = False) -> RichPresenter:
         # highlight=False：与 RichPresenter 自身一致，否则 rich 会给数字自动加粗，
         # 断言"限流(429)"这种连在一起的文本就会被打断
-        p._console = Console(
+        console = Console(
             file=io.StringIO(), force_terminal=True, width=80,
             no_color=True, highlight=False,
         )
-        return p
+        return RichPresenter(screen=Screen(console, interactive=interactive))
 
     def test_渲染一行(self):
         p = self._presenter()
@@ -101,12 +101,13 @@ class TestPresenterLine(unittest.TestCase):
 
     def test_渲染前先收尾流式(self):
         """重试行不能和 Live 抢屏（B13 的同类问题）。"""
-        p = self._presenter()
+        p = self._presenter(interactive=True)
         p._streaming = True
-        p._buffer = "半截内容"
+        p.render_delta(Delta(text="半截内容"))
+        self.assertIsNotNone(p._screen.live, "前置条件：流式期间应该有 Live")
         p(_event())
-        self.assertEqual(p._buffer, "")
-        self.assertIsNone(p._live)
+        self.assertEqual(p._screen.stream_text, "")
+        self.assertIsNone(p._screen.live, "提示行前必须先把 Live 收掉")
 
 
 class _FlakyInner:

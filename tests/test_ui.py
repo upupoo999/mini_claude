@@ -15,6 +15,10 @@ from mini_claude.transport.approval import AutoApproveHandler
 from mini_claude.transport.presenter import (
     NullPresenter, RichPresenter, _brief, _fmt_elapsed, _friendly_name,
 )
+from mini_claude.transport.screen import Screen
+from tests.terminal import Terminal, TerminalFile
+
+from rich.console import Console
 
 
 class TestPresenterHelpers(unittest.TestCase):
@@ -53,44 +57,31 @@ class TestStreamingRender(unittest.TestCase):
 
 
 class TestStreamingWindow(unittest.TestCase):
-    """B13 回归：Live 的 renderable 必须永远不高于终端。
+    """B13 回归（presenter 侧）：流式走 Screen，Live 必须能建起来也能收干净。
 
-    为什么要有这组测试：`vertical_overflow="visible"` 时，一旦内容高过终端，
-    Rich 擦不掉已经滚出可视区的行，每一帧都把半成品推进回滚区。
-    离线复现（12 行终端 / 40 行回答）：同一行在回滚区重复 29–30 次。
-    这里不跑终端模拟器，只锁住"窗口"这个前提条件本身。
+    窗口本身（"renderable 永远不高于终端"）的断言在 `tests/test_screen.py`；
+    这里锁住"presenter 真的通过 Screen 渲染、且不留残留 Live"。
     """
 
     @staticmethod
     def _presenter(rows: int) -> RichPresenter:
         import io
         from rich.console import Console
-        p = RichPresenter()
-        p._console = Console(file=io.StringIO(), force_terminal=True, width=60,
-                             height=rows, legacy_windows=False, no_color=True)
-        p._tty = True
-        return p
+        from mini_claude.transport.screen import Screen
+        console = Console(file=io.StringIO(), force_terminal=True, width=60,
+                          height=rows, legacy_windows=False, no_color=True)
+        return RichPresenter(screen=Screen(console, interactive=True))
 
-    def test_内容没超屏时原样返回(self):
-        p = self._presenter(rows=12)
-        p._buffer = "\n".join(f"line-{i:03d}" for i in range(5))
-        self.assertEqual(p._render_window(), p._buffer)
-
-    def test_内容超屏时只保留最后N行(self):
-        p = self._presenter(rows=12)
-        p._buffer = "\n".join(f"line-{i:03d}" for i in range(40))
-        win = p._render_window()
-        self.assertLessEqual(len(win.splitlines()), 11, "窗口必须比终端矮 1 行")
-        self.assertTrue(win.startswith("line-029"), "要保留最新的内容，不是开头")
-        self.assertTrue(win.endswith("line-039"))
-
-    def test_live_用_crop_兜底(self):
+    def test_流式经_Screen_建Live_且用crop兜底(self):
         """即使万一被折行撑高，crop 也不会溢出到回滚区。"""
         from mini_claude.core.protocols import Delta
         p = self._presenter(rows=12)
         p.render_delta(Delta(text="hello"))
-        self.assertEqual(p._live.vertical_overflow, "crop")
+        self.assertEqual(p._screen.live.vertical_overflow, "crop")
+        self.assertEqual(p._screen.stream_text, "hello")
         p._stop_stream()
+        self.assertIsNone(p._screen.live, "流结束后不能留下 Live")
+        self.assertEqual(p._screen.stream_text, "", "流结束后缓冲区要清空")
 
 
 class TestModeCommand(unittest.IsolatedAsyncioTestCase):
@@ -221,6 +212,88 @@ class TestReplUICommands(unittest.IsolatedAsyncioTestCase):
             path = None
 
         _cmd_status(loop, None, _Plan())   # 不抛异常
+
+
+class TestWaitIndicator(unittest.TestCase):
+    """等待提示（W6-T2）：模型调用的静默期必须有反馈，且任何收尾路径都不留残影。
+
+    用最小终端模拟器断言"屏幕上现在有什么"——渲染问题在沙箱里没法用眼睛看，
+    只能这样离线验证（与 B13 的复现方式一致）。
+    """
+
+    def setUp(self):
+        self._presenters = []
+
+    def tearDown(self):
+        # Live 活动时 Rich 会劫持 sys.stdout；测试不能把它留给下一个用例
+        for p in self._presenters:
+            p._screen.end_stream()
+            p._screen.set_busy(None)
+
+    def _presenter(self, rows: int = 8, width: int = 40):
+        term = Terminal(width=width, height=rows)
+        console = Console(file=TerminalFile(term), force_terminal=True, width=width,
+                          height=rows, no_color=True)
+        p = RichPresenter(screen=Screen(console, interactive=True))
+        self._presenters.append(p)
+        return term, p
+
+    def test_模型调用期间出现提示(self):
+        from mini_claude.core.events import ModelCallCompleted, ModelCallStarted
+        term, p = self._presenter()
+        self.assertEqual([ln for ln in term.visible if ln], [], "开始时屏幕应当是空的")
+        p(ModelCallStarted(run_id="r1"))
+        self.assertEqual(len(term.lines_with("等待模型…")), 1)
+        p(ModelCallCompleted(run_id="r1", content=None))
+        self.assertEqual([ln for ln in term.visible if ln], [], "结束后不留残影")
+
+    def test_首个delta让位给流式(self):
+        from mini_claude.core.events import ModelCallStarted
+        from mini_claude.core.protocols import Delta
+        term, p = self._presenter()
+        p(ModelCallStarted(run_id="r1"))
+        p.render_delta(Delta(text="hello"))
+        self.assertEqual([ln for ln in term.visible if ln], ["hello"])
+        self.assertIsNone(p._screen.busy, "有内容了，提示必须让位")
+        p._stop_stream()
+
+    def test_重试期间提示留着(self):
+        """退避也是"在等"：重试行打上方，提示继续转。"""
+        from mini_claude.core.events import ModelCallCompleted, ModelCallRetried, ModelCallStarted
+        term, p = self._presenter()
+        p(ModelCallStarted(run_id="r1"))
+        p(ModelCallRetried(run_id="r1", attempt=1, max_attempts=2, delay_s=4.2,
+                           category="rate_limit", status_code=429))
+        visible = [ln for ln in term.visible if ln]
+        self.assertTrue(any("限流(429)" in ln for ln in visible))
+        self.assertEqual(len(term.lines_with("等待模型…")), 1, "退避期间仍在等")
+        p(ModelCallCompleted(run_id="r1", content=None))
+        self.assertEqual(term.lines_with("等待模型…"), [])
+
+    def test_失败收尾不留残影(self):
+        from mini_claude.core.events import ModelCallStarted, RunCompleted
+        term, p = self._presenter()
+        p(ModelCallStarted(run_id="r1"))
+        p(RunCompleted(run_id="r1", status=RunStatus.FAILED, error="boom"))
+        self.assertEqual(term.lines_with("等待模型…"), [])
+
+    def test_中止收尾不留残影(self):
+        from mini_claude.core.events import ModelCallStarted, RunCompleted
+        term, p = self._presenter()
+        p(ModelCallStarted(run_id="r1"))
+        p(RunCompleted(run_id="r1", status=RunStatus.ABORTED, error="interrupted"))
+        self.assertEqual(term.lines_with("等待模型…"), [])
+
+    def test_非TTY不发提示(self):
+        import io
+        from contextlib import redirect_stdout
+        from mini_claude.core.events import ModelCallStarted
+        console = Console(file=io.StringIO(), force_terminal=False, width=40)
+        p = RichPresenter(screen=Screen(console, interactive=False))
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            p(ModelCallStarted(run_id="r1"))
+        self.assertEqual(buf.getvalue(), "", "管道/CI 下不该有动画")
 
 
 class TestRunAbortRendering(unittest.TestCase):

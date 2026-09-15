@@ -48,6 +48,7 @@ from mini_claude.tools.executor import ToolExecutor
 from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
 from mini_claude.tools.registry import ToolRegistry
 from mini_claude.transport.presenter import MultiSink, RichPresenter
+from mini_claude.transport.screen import Screen
 
 CAPS = {"read_file": ToolCapabilities(read_only=True, plan_safe=True)}
 TOOL_NAMES = ["read_file"]
@@ -143,10 +144,11 @@ class Scenario:
 async def run_scenario(mode: str, *, attempts: int = 2, tmp: str) -> Scenario:
     """真实 provider → 翻译 → 装饰器（真实退避）→ 真实 loop → 真实渲染 + 落盘。"""
     output = io.StringIO()
-    presenter = RichPresenter()
-    presenter._console = Console(
-        file=output, force_terminal=True, width=100, no_color=True, highlight=False
-    )
+    presenter = RichPresenter(screen=Screen(
+        Console(file=output, force_terminal=True, width=100, no_color=True, highlight=False),
+        # 非交互：delta 走裸写 stdout（与真实管道/CI 一致），本场景只断言文本行
+        interactive=False,
+    ))
     recorder = JsonlRecorder(paths=StoragePaths(root=Path(tmp)))
 
     provider = OpenAIModelProvider(

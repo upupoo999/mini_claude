@@ -3,15 +3,15 @@
 loop 每步 emit 事件，Presenter 作为 event_sink 接收并渲染。
 RichPresenter：交互式 CLI（rich 彩色输出，对齐 Claude Code / Codex 观感）
 NullPresenter：headless（benchmark / CI）
+
+分工（W6-T1 起）：**所有终端写入走 `transport/screen.Screen`**（唯一入口），
+Presenter 只负责"事件 → 显示"的翻译与语义状态（谁开始了、耗时多久、折没折叠）。
 """
 from __future__ import annotations
 
-import sys
-import time
 from typing import Any, Protocol
 
 from rich.console import Console
-from rich.live import Live
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.text import Text
@@ -19,10 +19,12 @@ from rich.text import Text
 from mini_claude.core.protocols import Delta
 from mini_claude.core.run import RunStatus
 from mini_claude.core.errors import CATEGORY_LABELS
+from mini_claude.transport.screen import Screen
 from mini_claude.core.events import (
     Event,
     ModelCallCompleted,
     ModelCallRetried,
+    ModelCallStarted,
     RunCompleted,
     RunStarted,
     ToolCallCompleted,
@@ -107,8 +109,15 @@ class NullPresenter:
 
 
 class RichPresenter:
-    def __init__(self, streaming: bool = False, show_results: bool = False) -> None:
-        self._console = Console(highlight=False)
+    def __init__(
+        self,
+        streaming: bool = False,
+        show_results: bool = False,
+        *,
+        screen: Screen | None = None,
+    ) -> None:
+        # 终端写入的唯一入口（W6-T1）：Live、流式窗口、逐字输出都归它管
+        self._screen = screen or Screen()
         # L2 真流式：streaming=True 时 content 已由 render_delta 逐字显示，
         # 事件里不再重复打印（ModelCallCompleted 跳过 content）
         self._streaming = streaming
@@ -119,16 +128,15 @@ class RichPresenter:
         self._starts: dict[str, float] = {}
         # call_id → 参数标识（完成行能对上发起；事件不带 args，避免事件膨胀）
         self._briefs: dict[str, str] = {}
-        self._tty = sys.stdout.isatty()
-        # L2 流式（仅 TTY）：Live 逐 delta 显示原始文本，结束时替换为 Markdown
-        self._live: Live | None = None
-        self._buffer = ""
-        self._last_render = 0.0
-        self._last_len = 0
+
+    @property
+    def _console(self) -> Console:
+        """兼容入口：拿到底层 console（测试里 mock.patch.object 用得上）。"""
+        return self._screen.console
 
     def render_banner(self, model: str, cwd: str, mode: str) -> None:
         """会话开头 banner：模型 / 目录 / 权限模式。"""
-        self._console.print(
+        self._screen.print(
             Panel(
                 f"[bold]Mini Claude[/bold]   [dim]model={model} · {cwd}[/dim]\n"
                 f"[cyan]mode: {mode}[/cyan]",
@@ -137,78 +145,37 @@ class RichPresenter:
         )
 
     def render_delta(self, delta: Delta) -> None:
-        """L2 真流式：TTY 下 Live 逐 delta 显示「原始文本」，结束时换成 Markdown。
+        """L2 真流式：交互模式下 Live 逐 delta 显示「原始文本」，结束时换成 Markdown。
 
-        关键：Live.update() 的 refresh 默认 False（不重渲染），必须传 refresh=True，
-        否则所有内容只在 stop() 时一次性输出（之前"瞬时输出"的根因）。
-        非 TTY：纯逐字写 stdout。
+        渲染细节（节流、窗口、Live 生命周期）全在 Screen 里；非 TTY 由 Screen
+        退化为逐字写 stdout。
         """
-        if not delta.text:
-            return
-        if not self._tty:
-            sys.stdout.write(delta.text)
-            sys.stdout.flush()
-            return
-        if self._live is None:
-            self._live = Live(
-                "", console=self._console, auto_refresh=False,
-                # crop 是安全网：正常情况下 _render_window() 已经把内容裁到屏幕内，
-                # 万一某一行被 Rich 折行撑高，crop 保证它不会溢出到回滚区（B13）
-                vertical_overflow="crop",
-            )
-            self._live.start()
-        self._buffer += delta.text
-        # 自适应节流：短回答每 delta 刷新（平滑）；长回答 200ms/500 字符才刷新（防 O(n^2) 拖慢）
-        long_output = len(self._buffer) > 1000
-        now = time.monotonic()
-        if (not long_output
-                or now - self._last_render >= 0.2
-                or len(self._buffer) - self._last_len >= 500):
-            self._live.update(Text(self._render_window()), refresh=True)   # refresh=True 关键
-            self._last_render = now
-            self._last_len = len(self._buffer)
-
-    def _render_window(self) -> str:
-        """只把 buffer 的**最后 N 行**交给 Live（B13 修复）。
-
-        `vertical_overflow="visible"` 时，一旦内容高过终端，Rich 就无法擦除已经滚出
-        可视区的行 → 每一帧都把半成品推进回滚区。离线复现（12 行终端 / 40 行回答）：
-        同一行在回滚区出现 **30 次**，共 465 行垃圾。
-
-        改 `crop` 能止住污染，但画面会**冻在开头**，看不到新文字（实测流式第 16 帧时
-        屏上仍是第 0–11 行）。所以只喂最后 N 行：renderable 永远 ≤ 屏幕高度，
-        既不污染，又能看到最新内容。
-        """
-        height = max(3, self._console.size.height - 1)
-        lines = self._buffer.splitlines()
-        if len(lines) <= height:
-            return self._buffer
-        return "\n".join(lines[-height:])
+        self._screen.push_stream(delta.text)
 
     def _stop_stream(self) -> None:
-        """流结束：把已显示区域替换为 rich Markdown 渲染，然后停 Live。"""
-        if self._live is not None:
-            if self._buffer:
-                self._live.update(Markdown(self._buffer), refresh=True)
-            self._live.stop()
-            self._live = None
-        self._buffer = ""
-        self._last_render = 0.0
-        self._last_len = 0
+        """流结束：把已显示区域换成 Markdown，然后收起 Live（Screen 负责细节）。"""
+        text = self._screen.stream_text
+        self._screen.end_stream(Markdown(text) if text else None)
 
     def __call__(self, event: Event) -> None:
         if isinstance(event, RunStarted):
             # 不回声 task：REPL 里输入已由用户自己打出；Claude Code 不回显
             pass
+        elif isinstance(event, ModelCallStarted):
+            # 模型调用的静默期：给一行会自己擦掉的 spinner，用户能区分
+            # "在等模型"和"卡死了"（W6-T2）。首个 delta 或结束时自动让位。
+            self._screen.set_busy("等待模型…")
         elif isinstance(event, ModelCallCompleted):
+            self._screen.set_busy(None)
             # streaming 模式：content 已由 render_delta 逐字显示，跳过避免重复
             if self._streaming:
                 self._stop_stream()
             elif event.content:
-                self._console.print(Markdown(event.content))
+                self._screen.print(Markdown(event.content))
         elif isinstance(event, ModelCallRetried):
             self._stop_stream()   # 与工具行同一防御：别让 Live 与提示行打架
-            self._console.print(f"  [yellow]⟳[/yellow] [yellow]{_retry_text(event)}[/yellow]")
+            # 但等待提示要留着：退避期间确实还在等，用户该看得见
+            self._screen.print(f"  [yellow]⟳[/yellow] [yellow]{_retry_text(event)}[/yellow]")
         elif isinstance(event, ToolCallStarted):
             self._stop_stream()   # 防御：工具卡片前确保流已收尾
             self._starts[event.call_id] = event.timestamp
@@ -216,7 +183,7 @@ class RichPresenter:
             icon = _ICONS.get(event.name, "🔨")
             friendly = _friendly_name(event.name)
             label = f"{icon} {friendly}{_brief(event.args)}"
-            self._console.print(f"  [bold yellow]{label}[/bold yellow]")
+            self._screen.print(f"  [bold yellow]{label}[/bold yellow]")
         elif isinstance(event, ToolCallCompleted):
             icon = _ICONS.get(event.name, "🔨")
             friendly = _friendly_name(event.name)
@@ -225,12 +192,13 @@ class RichPresenter:
             mark = "✓" if event.ok else "✗"
             color = "green" if event.ok else "red"
             head = f"{icon} {friendly}{brief} {mark}{_fmt_elapsed(elapsed)}"
-            self._console.print(f"  [{color}]{head.strip()}[/{color}]")
+            self._screen.print(f"  [{color}]{head.strip()}[/{color}]")
             if not event.ok:
-                self._console.print(_result_panel("    " + _preview(event.result.strip()), "red"))  # 失败必显示
+                self._screen.print(_result_panel("    " + _preview(event.result.strip()), "red"))  # 失败必显示
             elif self._show_results:
-                self._console.print(_result_panel("    " + _preview(event.result.strip()), "dim"))  # 默认折叠
+                self._screen.print(_result_panel("    " + _preview(event.result.strip()), "dim"))  # 默认折叠
         elif isinstance(event, RunCompleted):
+            self._screen.set_busy(None)   # 任何收尾路径都不留残影
             self._stop_stream()
             self._render_completed(event.status, event.error)
 
@@ -245,8 +213,8 @@ class RichPresenter:
         line = Text(f"■ {value}", style=f"bold {color}")
         if error:
             line.append(f" — {error}", style=color)
-        self._console.print()
-        self._console.print(line)
+        self._screen.print()
+        self._screen.print(line)
 
 
 def _result_panel(text: str, color: str) -> Text:
