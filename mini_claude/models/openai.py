@@ -1,20 +1,35 @@
 """OpenAI 兼容模型适配器 —— 实现 core 的 ModelProvider 协议。
 
-职责三件事：
+职责四件事：
 1. serialize：core 的 typed 消息 → OpenAI wire format（dict）
 2. 调用：AsyncOpenAI chat.completions.create（流式）
 3. parse：把流式 chunk 累加成 core 的 ModelResponse
+4. translate：把 provider 异常翻译成 core 的分类错误（`core/errors.py`）
 
-本文件是唯一知道 OpenAI wire format 的地方。
+本文件是唯一知道 OpenAI wire format 的地方 —— 也是唯一知道 `openai` 异常类型的地方。
+翻译之后，重试策略（`models/retry.py`）只看分类、不看 provider。
 """
 from __future__ import annotations
 
 import json
 from typing import Any, AsyncIterator, Callable
 
-from openai import AsyncOpenAI
+from openai import (
+    APIConnectionError,
+    APIStatusError,
+    APITimeoutError,
+    AsyncOpenAI,
+    OpenAIError,
+)
 
 from mini_claude.config.agent import ModelConfig
+from mini_claude.core.errors import (
+    ContextOverflowModelError,
+    FatalModelError,
+    ModelCallError,
+    NetworkModelError,
+    RateLimitedModelError,
+)
 from mini_claude.core.messages import (
     AssistantMessage,
     Message,
@@ -64,6 +79,114 @@ def serialize_tool(tool: Tool) -> dict[str, Any]:
             "parameters": tool.input_schema,
         },
     }
+
+
+# ─── 异常翻译：provider 异常 → core 分类 ────────────────────────
+
+#: 这些 HTTP 状态码算「临时故障」：重试通常有效（429 另有专门分支）
+_RETRYABLE_STATUS = frozenset({408, 409, 425, 500, 502, 503, 504, 522, 524, 529})
+
+#: 状态码 → 该做什么（fatal 用；只看 4xx 分不清 400/404）
+_STATUS_HINTS = {
+    401: "api_key 无效或已过期（检查 config.toml 里的 api_key）",
+    403: "该 api_key 无权访问这个模型或接口",
+    404: "模型名或 base_url 不存在（检查 model / base_url）",
+}
+
+#: 文案兜底：provider 换了异常类型时，靠关键词仍能定性
+_NETWORK_KEYWORDS = (
+    "connection error", "connection reset", "connection refused", "econnreset",
+    "econnrefused", "timed out", "timeout", "socket hang up",
+    "temporarily unavailable", "server error", "bad gateway",
+    "service unavailable", "502", "503", "504",
+)
+_RATE_KEYWORDS = ("rate limit", "too many requests", "429")
+_OVERFLOW_KEYWORDS = (
+    "context_length_exceeded", "context length", "maximum context",
+    "too many tokens", "reduce the length",
+)
+
+
+def _retry_after_s(exc: BaseException) -> float | None:
+    """取 `Retry-After` 头（秒）。拿不到 / 解析不了 → None（退回本地退避）。
+
+    规范允许该头写成 HTTP-date；provider 实际都用秒数，故只解析数字 ——
+    非数字一律 None（不猜）。
+    """
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    if not headers:
+        return None
+    try:
+        raw = headers.get("retry-after")
+    except Exception:                       # 头对象行为异常不该盖过原始错误
+        return None
+    if raw is None:
+        return None
+    try:
+        value = float(str(raw).strip())
+    except ValueError:
+        return None
+    return value if value >= 0 else None
+
+
+def _text_has(text: str, keywords: tuple[str, ...]) -> bool:
+    return any(k in text for k in keywords)
+
+
+def _is_overflow(exc: BaseException) -> bool:
+    """超窗判定：`code` 优先，其次文案（provider 不一定回 code）。"""
+    code = str(getattr(exc, "code", "") or "").lower()
+    if "context_length_exceeded" in code:
+        return True
+    return _text_has(str(exc).lower(), _OVERFLOW_KEYWORDS)
+
+
+def _translate_status(exc: APIStatusError) -> ModelCallError:
+    """按 HTTP 状态码定性。"""
+    status = exc.status_code
+    detail = str(exc)
+    if status == 429:
+        return RateLimitedModelError(
+            "provider 返回 429", status_code=status,
+            retry_after_s=_retry_after_s(exc), detail=detail,
+        )
+    if status in _RETRYABLE_STATUS or status >= 500:
+        return NetworkModelError("provider 暂时不可用", status_code=status, detail=detail)
+    if status < 400:                        # 不该发生：兜到未知，别伪装成配置错
+        return ModelCallError(
+            f"provider 返回异常状态 {status}", status_code=status, detail=detail
+        )
+    if status == 400 and _is_overflow(exc):
+        return ContextOverflowModelError(detail=detail)
+    return FatalModelError(
+        "provider 拒绝了这次请求", status_code=status, detail=detail,
+        hint=_STATUS_HINTS.get(status),
+    )
+
+
+def translate_error(exc: BaseException) -> ModelCallError | None:
+    """provider 异常 → `core/errors.py` 的分类错误；**None = 不认识，调用方原样抛出**。
+
+    判定顺序：**异常类型 → `status_code` → 文案兜底**。
+    只翻译 `openai` 家族的异常（已经分类过的直接透传）：
+    本地编程错误（`ValueError` 之类）不属于"模型调用失败"，
+    翻译它只会让真 bug 被当成网络抖动重试掉。
+    """
+    if isinstance(exc, ModelCallError):
+        return exc
+    if isinstance(exc, (APIConnectionError, APITimeoutError)):
+        return NetworkModelError("连接 provider 失败", detail=str(exc))
+    if isinstance(exc, APIStatusError):
+        return _translate_status(exc)
+    if isinstance(exc, OpenAIError):
+        # 没有状态码的 provider 错误：靠文案定性，最后兜到未知（不重试）
+        text = str(exc).lower()
+        if _text_has(text, _NETWORK_KEYWORDS):
+            return NetworkModelError("连接 provider 失败", detail=str(exc))
+        if _text_has(text, _RATE_KEYWORDS):
+            return RateLimitedModelError("provider 返回限流", detail=str(exc))
+        return ModelCallError("provider 返回未分类错误", detail=str(exc))
+    return None
 
 
 # ─── 流式 chunk 累加：→ ModelResponse ──────────────────────────
@@ -185,8 +308,16 @@ class OpenAIModelProvider:
         if tool_schemas:
             kwargs["tools"] = tool_schemas
 
-        stream = await self._client.chat.completions.create(**kwargs)
-        return await _accumulate_stream(stream, on_delta=on_delta)
+        # 出口守卫：从这一层往外的异常一律是 core 的分类错误（翻译不了的原样抛出）。
+        # 覆盖两段：create() 的握手失败，以及迭代流的过程中的断流。
+        try:
+            stream = await self._client.chat.completions.create(**kwargs)
+            return await _accumulate_stream(stream, on_delta=on_delta)
+        except Exception as exc:
+            translated = translate_error(exc)
+            if translated is None:
+                raise
+            raise translated from exc
 
     async def close(self) -> None:
         """显式关闭底层 httpx 客户端（避免收尾时 async 生成器 GC 噪音）。"""

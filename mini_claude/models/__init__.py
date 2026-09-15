@@ -4,9 +4,9 @@
 其他模块不接触 API 格式。
 """
 from .base import ModelProvider, ModelResponse, Usage
-from .openai import OpenAIModelProvider, serialize_message, serialize_tool
+from .openai import OpenAIModelProvider, serialize_message, serialize_tool, translate_error
 
 __all__ = [
     "ModelProvider", "ModelResponse", "Usage",
-    "OpenAIModelProvider", "serialize_message", "serialize_tool",
+    "OpenAIModelProvider", "serialize_message", "serialize_tool", "translate_error",
 ]
