@@ -1,5 +1,4 @@
-git add mini_claude/config/run.py mini_claude/config/specs.py mini_claude/entrypoints/cli.py tests/test_config_toml.py tests/test_retry_policy.py
-  git commit -m "W5-T4 config: [retry] section (attempts, max_elapsed_s) wired into RunConfig""""重试策略单测：假时钟 + 假 provider —— 零真实等待、零网络、零真实 key。
+"""重试策略单测：假时钟 + 假 provider —— 零真实等待、零网络、零真实 key。
 
 锁四件事：
 1. 退避序列（指数 + 抖动 + 封顶）与 `Retry-After` 优先；
