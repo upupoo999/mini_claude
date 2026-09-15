@@ -32,4 +32,9 @@ class RunConfig:
     keep_recent_tool_rounds: int = 5           # L2(a)：保留最近 N 个工具回合（W4b）
     compress_cooldown: int = 10                # 压缩后冷却轮数（防频繁压缩）
 
+    # ── 模型调用重试（W5）──
+    # 只对"可重试的错误"（网络 / 超时 / 5xx / 429）生效；鉴权、参数错误立即失败。
+    retry_attempts: int = 2                    # 额外重试次数（0 = 不重试，回滚开关）
+    retry_max_elapsed_s: float = 60.0          # 一次模型调用内累计等待上限（秒；0 = 不等待）
+
     # 决策：不做 USD 计价（各模型价格不同不可信），只统计 token + 轮数

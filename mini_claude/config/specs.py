@@ -13,6 +13,7 @@
 
     [agent]                   # 静态能力（覆盖 AgentConfig / RunConfig 默认值）
     [context]                 # 压缩与窗口参数
+    [retry]                   # 模型调用失败的重试参数
 
 三条规则贯穿全文：
 - 结构性问题（缺 model / provider 段 / api_key）→ 报错，不猜；
@@ -40,7 +41,7 @@ class ConfigError(Exception):
 
 #: 顶层允许的键（其余 → 告警忽略）
 TOP_LEVEL_KEYS = frozenset(
-    {"model", "model_provider", "model_providers", "agent", "context"}
+    {"model", "model_provider", "model_providers", "agent", "context", "retry"}
 )
 
 #: provider 段里由程序解释的键：不透传给请求
@@ -62,6 +63,9 @@ CONTEXT_KEYS = frozenset(
      "force_turns", "keep_recent", "keep_recent_manual", "keep_recent_force",
      "keep_recent_tool_results", "keep_recent_tool_rounds", "cooldown"}
 )
+
+#: `[retry]` 允许的键
+RETRY_KEYS = frozenset({"attempts", "max_elapsed_s"})
 
 #: 合法权限模式（与 AgentConfig.permission_mode 一致）
 PERMISSION_MODES = ("default", "plan", "acceptEdits", "bypassPermissions", "dontAsk")
@@ -97,12 +101,21 @@ class AgentSpec:
 
 
 @dataclass
+class RetrySpec:
+    """`[retry]` 段：模型调用失败的重试参数（默认值 == `RunConfig` 同名字段，有测试防漂移）。"""
+
+    attempts: int = 2              # 额外重试次数（0 = 不重试）
+    max_elapsed_s: float = 60.0    # 一次模型调用内累计等待上限（秒；0 = 不等待）
+
+
+@dataclass
 class AppConfig:
     """配置文件解析后的全量结果。"""
 
     model: ModelConfig
     agent: AgentSpec = field(default_factory=AgentSpec)
     context: ContextSpec = field(default_factory=ContextSpec)
+    retry: RetrySpec = field(default_factory=RetrySpec)
 
 
 # ── 解析 ──────────────────────────────────────────────────────────
@@ -137,12 +150,13 @@ def parse_app_config(data: Any, *, source: str = "<config>") -> AppConfig:
                             provider_id=provider_id, source=source)
     agent = _parse_agent(data.get("agent"), source=source)
     context = _parse_context(data.get("context"), source=source)
+    retry = _parse_retry(data.get("retry"), source=source)
 
     for key in data:
         if key not in TOP_LEVEL_KEYS:
             _warn(source, f"顶层未知键 {key!r} 已忽略（可用：{', '.join(sorted(TOP_LEVEL_KEYS))}）")
 
-    return AppConfig(model=model, agent=agent, context=context)
+    return AppConfig(model=model, agent=agent, context=context, retry=retry)
 
 
 def _parse_provider(
@@ -250,6 +264,27 @@ def _parse_context(raw: Any, *, source: str) -> ContextSpec:
     return spec
 
 
+def _parse_retry(raw: Any, *, source: str) -> RetrySpec:
+    """`[retry]` 段：缺段/缺键都用默认值（现有配置文件不需要改）。"""
+    spec = RetrySpec()
+    if raw is None:
+        return spec
+    if not isinstance(raw, dict):
+        _warn(source, "[retry] 应是 TOML 表，已忽略")
+        return spec
+
+    for key in raw:
+        if key not in RETRY_KEYS:
+            _warn(source, f"[retry] 未知键 {key!r} 已忽略")
+
+    # attempts = 0 是合法值：它是"关掉重试"的开关，不是配置错误
+    spec.attempts = _bounded_int(raw, spec.attempts, source, "retry.attempts", minimum=0)
+    spec.max_elapsed_s = _non_negative_float(
+        raw, spec.max_elapsed_s, source, "retry.max_elapsed_s"
+    )
+    return spec
+
+
 # ── 取值工具（越界/类型错 → 告警 + 默认值）─────────────────────────
 
 def _warn(source: str, message: str) -> None:
@@ -277,6 +312,14 @@ def _ratio(raw: dict, default: float, source: str, label: str) -> float:
     value = raw.get(label.split(".")[-1], default)
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not (0 < value <= 1):
         _warn(source, f"{label} 应在 (0, 1] 区间，用默认 {default}")
+        return default
+    return float(value)
+
+
+def _non_negative_float(raw: dict, default: float, source: str, label: str) -> float:
+    value = raw.get(label.split(".")[-1], default)
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+        _warn(source, f"{label} 应为 ≥ 0 的数值，用默认 {default}")
         return default
     return float(value)
 
@@ -341,4 +384,9 @@ keep_recent_force = 3         # 强制压缩保留轮数
 keep_recent_tool_results = 5  # L1：保留最近 N 个可剪工具结果（0 = 全剪）
 keep_recent_tool_rounds = 5   # L2(a)：保留最近 N 个工具回合
 cooldown = 10                 # 压缩后冷却轮数
+
+# ── retry：模型调用失败时的重试 ─────────────────────────────────
+[retry]
+attempts = 2                  # 可重试错误（网络 / 超时 / 5xx / 429）的额外重试次数；0 = 不重试
+max_elapsed_s = 60            # 一次模型调用内累计等待上限（秒）；0 = 不等待
 '''

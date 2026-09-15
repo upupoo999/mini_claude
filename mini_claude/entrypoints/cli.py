@@ -216,6 +216,12 @@ CONTEXT_TO_RUN_CONFIG = {
     "cooldown": "compress_cooldown",
 }
 
+#: `[retry]` 字段名 → `RunConfig` 字段名
+RETRY_TO_RUN_CONFIG = {
+    "attempts": "retry_attempts",
+    "max_elapsed_s": "retry_max_elapsed_s",
+}
+
 
 def run_config_from_specs(app: AppConfig) -> RunConfig:
     """只按配置文件组装 `RunConfig`（REPL 每轮用它）。
@@ -227,6 +233,10 @@ def run_config_from_specs(app: AppConfig) -> RunConfig:
         run_field: getattr(app.context, spec_field)
         for spec_field, run_field in CONTEXT_TO_RUN_CONFIG.items()
     }
+    kwargs.update({
+        run_field: getattr(app.retry, spec_field)
+        for spec_field, run_field in RETRY_TO_RUN_CONFIG.items()
+    })
     kwargs["max_turns"] = app.agent.max_turns
     kwargs["timeout_s"] = app.agent.timeout_s
     return RunConfig(**kwargs)

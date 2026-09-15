@@ -1,4 +1,5 @@
-"""重试策略单测：假时钟 + 假 provider —— 零真实等待、零网络、零真实 key。
+git add mini_claude/config/run.py mini_claude/config/specs.py mini_claude/entrypoints/cli.py tests/test_config_toml.py tests/test_retry_policy.py
+  git commit -m "W5-T4 config: [retry] section (attempts, max_elapsed_s) wired into RunConfig""""重试策略单测：假时钟 + 假 provider —— 零真实等待、零网络、零真实 key。
 
 锁四件事：
 1. 退避序列（指数 + 抖动 + 封顶）与 `Retry-After` 优先；
@@ -18,6 +19,7 @@ from mini_claude.core.errors import (
     RateLimitedModelError,
 )
 from mini_claude.core.protocols import Delta, ModelResponse, Usage
+from mini_claude.config.run import RunConfig
 from mini_claude.models.retry import (
     BASE_DELAY_S,
     DEFAULT_ATTEMPTS,
@@ -25,6 +27,15 @@ from mini_claude.models.retry import (
     MAX_DELAY_S,
     RetryingModelProvider,
 )
+
+
+class TestDefaults(unittest.TestCase):
+    """防漂移：装饰器默认值必须等于配置默认值（否则"没配"和"配了默认"行为不同）。"""
+
+    def test_默认值与_RunConfig_一致(self):
+        cfg = RunConfig()
+        self.assertEqual(DEFAULT_ATTEMPTS, cfg.retry_attempts)
+        self.assertEqual(DEFAULT_MAX_ELAPSED_S, cfg.retry_max_elapsed_s)
 
 
 # ─── 假件 ────────────────────────────────────────────────────────

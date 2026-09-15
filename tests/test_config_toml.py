@@ -21,6 +21,7 @@ from mini_claude.config.run import RunConfig
 from mini_claude.config.specs import (
     AgentSpec,
     ContextSpec,
+    RetrySpec,
     parse_app_config,
 )
 
@@ -140,6 +141,21 @@ class TestParseAppConfig(unittest.TestCase):
         self.assertEqual(AgentSpec().max_turns, RunConfig().max_turns)
         self.assertEqual(AgentSpec().timeout_s, RunConfig().timeout_s)
 
+    def test_retry_段(self):
+        app = parse_app_config(minimal(retry={"attempts": 5, "max_elapsed_s": 12.5}))
+        self.assertEqual(app.retry.attempts, 5)
+        self.assertEqual(app.retry.max_elapsed_s, 12.5)
+
+    def test_没有_retry_段用默认(self):
+        """现有配置文件（没有 [retry]）必须原样可用。"""
+        self.assertEqual(parse_app_config(minimal()).retry, RetrySpec())
+
+    def test_retry_默认值与_RunConfig_一致(self):
+        """防漂移：配置默认值与 RunConfig 默认值必须一致。"""
+        spec, run = RetrySpec(), RunConfig()
+        self.assertEqual(spec.attempts, run.retry_attempts)
+        self.assertEqual(spec.max_elapsed_s, run.retry_max_elapsed_s)
+
 
 class TestModelNameOrDefault(unittest.TestCase):
     """展示场景（eval 报告标签）不该因配置缺失而中断。"""
@@ -254,6 +270,27 @@ class TestLenientValues(unittest.TestCase):
             app = parse_app_config(minimal(agent="nope"))
         self.assertEqual(app.agent, AgentSpec())
 
+    def test_retry_段类型错用默认(self):
+        with self.assertLogs(WARN_LOGGER, level="WARNING"):
+            app = parse_app_config(minimal(retry="nope"))
+        self.assertEqual(app.retry, RetrySpec())
+
+    def test_retry_未知键告警并忽略(self):
+        with self.assertLogs(WARN_LOGGER, level="WARNING") as logs:
+            app = parse_app_config(minimal(retry={"nope": 1}))
+        self.assertIn("nope", "\n".join(logs.output))
+        self.assertEqual(app.retry, RetrySpec())
+
+    def test_retry_非法值用默认(self):
+        with self.assertLogs(WARN_LOGGER, level="WARNING"):
+            app = parse_app_config(minimal(retry={"attempts": -1, "max_elapsed_s": "x"}))
+        self.assertEqual(app.retry, RetrySpec())
+
+    def test_retry_零是合法值(self):
+        """0 = 关掉重试 / 不等待 —— 这是回滚开关，不是配置错误。"""
+        app = parse_app_config(minimal(retry={"attempts": 0, "max_elapsed_s": 0}))
+        self.assertEqual((app.retry.attempts, app.retry.max_elapsed_s), (0, 0.0))
+
 
 class TestLoadFromDisk(unittest.TestCase):
     def setUp(self):
@@ -326,6 +363,7 @@ class TestLoadFromDisk(unittest.TestCase):
         self.assertIn("openai", data["model_providers"])
         self.assertIn("agent", data)
         self.assertIn("context", data)
+        self.assertIn("retry", data)
 
     def test_模板经解析得到默认值(self):
         """模板里写出来的值应与默认值一致（防止模板和代码各说各话）。"""
@@ -335,6 +373,7 @@ class TestLoadFromDisk(unittest.TestCase):
         self.assertEqual((app.context.window, app.context.threshold),
                          (ContextSpec().window, ContextSpec().threshold))
         self.assertEqual(app.agent.max_turns, RunConfig().max_turns)
+        self.assertEqual(app.retry, RetrySpec())
 
 
 class TestCliWiring(unittest.IsolatedAsyncioTestCase):
@@ -365,6 +404,12 @@ class TestCliWiring(unittest.IsolatedAsyncioTestCase):
 
         cfg = run_config_from_specs(self._app(agent={"max_turns": 7, "timeout_s": 42}))
         self.assertEqual((cfg.max_turns, cfg.timeout_s), (7, 42.0))
+
+    def test_retry_段进入_RunConfig(self):
+        from mini_claude.entrypoints.cli import run_config_from_specs
+
+        cfg = run_config_from_specs(self._app(retry={"attempts": 3, "max_elapsed_s": 9}))
+        self.assertEqual((cfg.retry_attempts, cfg.retry_max_elapsed_s), (3, 9.0))
 
     def test_cli_覆盖配置(self):
         from mini_claude.entrypoints.cli import resolve_run_config
