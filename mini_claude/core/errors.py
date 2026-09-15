@@ -36,6 +36,7 @@ class ModelCallError(Exception):
     - `status_code`：HTTP 状态码（拿不到就是 None）
     - `retry_after_s`：服务端要求的等待秒数（限流场景且 provider 给了才有）
     - `detail`：provider 原始摘要（**只进日志，不进 UI**）
+    - `note`：策略层补的一句说明（"已重试 2 次" / "预算不足"），由 `annotate()` 填
     """
 
     category: str = CATEGORY_UNKNOWN
@@ -55,6 +56,16 @@ class ModelCallError(Exception):
         self.status_code = status_code
         self.retry_after_s = retry_after_s
         self.detail = detail
+        self.note: str | None = None
+
+    def annotate(self, note: str) -> "ModelCallError":
+        """补一句"策略层的说明"（重试次数 / 为什么放弃），返回自身便于链式。
+
+        为什么要它：分类结果出自适配器，而"重试了几次才放弃"只有重试策略知道；
+        两者拼在同一句话里，用户才读得懂结局。
+        """
+        self.note = note
+        return self
 
     def describe(self) -> str:
         """面向用户的一行文案：分类 + 原因 +（HTTP 状态码）+ 下一步。"""
@@ -63,6 +74,8 @@ class ModelCallError(Exception):
             text += f"（HTTP {self.status_code}）"
         if self.hint:
             text += f" —— {self.hint}"
+        if self.note:
+            text += f"（{self.note}）"
         return text
 
     def __str__(self) -> str:

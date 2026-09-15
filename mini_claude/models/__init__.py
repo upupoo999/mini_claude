@@ -5,8 +5,10 @@
 """
 from .base import ModelProvider, ModelResponse, Usage
 from .openai import OpenAIModelProvider, serialize_message, serialize_tool, translate_error
+from .retry import RetryInfo, RetryingModelProvider
 
 __all__ = [
     "ModelProvider", "ModelResponse", "Usage",
     "OpenAIModelProvider", "serialize_message", "serialize_tool", "translate_error",
+    "RetryInfo", "RetryingModelProvider",
 ]

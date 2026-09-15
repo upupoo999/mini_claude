@@ -97,6 +97,18 @@ class TestDescribe(unittest.TestCase):
         ):
             self.assertIn(category, CATEGORY_LABELS)
 
+    def test_策略层说明可以补进文案(self):
+        """重试策略补的"已重试 N 次"要出现在用户文案里（结局才读得懂）。"""
+        e = NetworkModelError("连接失败", status_code=503)
+        e.annotate("已重试 2 次")
+        self.assertIn("已重试 2 次", e.describe())
+        self.assertIn("已重试 2 次", str(e))
+        self.assertIn("检查网络连接或 base_url", str(e))   # 原有提示不丢
+
+    def test_annotate_返回自身(self):
+        e = FatalModelError("x", status_code=401)
+        self.assertIs(e.annotate("y"), e)
+
 
 class TestIsRetryable(unittest.TestCase):
     def test_可重试两类(self):
