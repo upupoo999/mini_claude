@@ -18,6 +18,7 @@ from mini_claude.context.state import CompressionState
 from mini_claude.context.summarizer import LLMSummarizer
 from mini_claude.core.protocols import ApprovalHandler, Delta, ModelProvider
 from mini_claude.models.openai import OpenAIModelProvider
+from mini_claude.models.retry import RetryingModelProvider
 from mini_claude.runtime.hooks import BaseHook, HookDispatcher
 from mini_claude.runtime.loop import AgentLoop
 from mini_claude.session.manager import SessionManager
@@ -94,8 +95,16 @@ def create_agent(
     bash_env: ExecutionEnv | None = None,  # 执行后端（默认 LocalExecEnv；L2 注入 BwrapExecEnv）
     compress_observers: list | None = None,  # 压缩后挂点（CompressObserver；W6 注册 todo）
 ) -> AgentLoop:
-    # 模型
+    # 模型：装配**唯一**的重试点。
+    # `[retry].attempts = 0` 时不包 → 行为退回"异常直通 loop"，这也是紧急回滚开关。
+    # 注入的 model（测试 / 评测用的 Mock）同样会被包：装饰器对"不抛错的模型"完全透明。
     model_provider = model or OpenAIModelProvider(config.model)
+    if run_config.retry_attempts > 0:
+        model_provider = RetryingModelProvider(
+            model_provider,
+            attempts=run_config.retry_attempts,
+            max_elapsed_s=run_config.retry_max_elapsed_s,
+        )
 
     # 工具
     registry = ToolRegistry()

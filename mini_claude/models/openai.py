@@ -40,6 +40,14 @@ from mini_claude.core.messages import (
 )
 from mini_claude.core.protocols import Delta, ModelProvider, ModelResponse, Tool, Usage
 
+try:                                    # openai 3.x 自带的传输层（内嵌的 httpx）
+    import httpx2 as _http
+except ImportError:                     # pragma: no cover - 老版本用标准 httpx
+    try:
+        import httpx as _http
+    except ImportError:
+        _http = None
+
 
 # ─── 序列化：core 消息 → OpenAI dict ────────────────────────────
 
@@ -178,6 +186,11 @@ def translate_error(exc: BaseException) -> ModelCallError | None:
         return NetworkModelError("连接 provider 失败", detail=str(exc))
     if isinstance(exc, APIStatusError):
         return _translate_status(exc)
+    if _http is not None and isinstance(exc, _http.HTTPError):
+        # 传输层错误：SDK 只在**握手**阶段把它包成 APIConnectionError，
+        # 迭代流的过程中（读到一半连接被重置）会原样抛出 —— 这里补上分类，
+        # 否则用户看到的是一句 httpx 原文，重试策略也认不出来。
+        return NetworkModelError("与 provider 的连接中断", detail=str(exc))
     if isinstance(exc, OpenAIError):
         # 没有状态码的 provider 错误：靠文案定性，最后兜到未知（不重试）
         text = str(exc).lower()

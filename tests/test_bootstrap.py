@@ -44,6 +44,58 @@ class TestPinnedTools(unittest.TestCase):
         self.assertEqual(asm._pinned_tools, frozenset({"todo_write"}))
 
 
+
+class TestRetryAssembly(unittest.TestCase):
+    """W5-T6：重试装饰器只在装配点包一层，且 attempts=0 时不包（回滚开关）。"""
+
+    def _loop(self, run_config: RunConfig):
+        config = AgentConfig(
+            model=ModelConfig(name="mock"), system_prompt="s",
+            tools=["read_file"], permission_mode="bypassPermissions",
+        )
+        model = MockModel(["done"])
+        loop = create_agent(
+            config=config, run_config=run_config,
+            approval=AutoApproveHandler(), presenter=NullPresenter(), model=model,
+        )
+        return loop, model
+
+    def test_默认包一层装饰器(self):
+        from mini_claude.models.retry import RetryingModelProvider
+
+        loop, model = self._loop(RunConfig(retry_attempts=2))
+        self.assertIsInstance(loop._model, RetryingModelProvider)
+        self.assertIs(loop._model._inner, model)     # 内层就是注入的那个模型
+
+    def test_参数来自_RunConfig(self):
+        loop, _ = self._loop(RunConfig(retry_attempts=3, retry_max_elapsed_s=9.0))
+        self.assertEqual(loop._model._attempts, 3)
+        self.assertEqual(loop._model._max_elapsed_s, 9.0)
+
+    def test_attempts_为零时不包(self):
+        """回滚：不改代码，只把配置改成 0 即退回现状。"""
+        loop, model = self._loop(RunConfig(retry_attempts=0))
+        self.assertIs(loop._model, model)
+
+class TestRetryAssemblyRun(unittest.IsolatedAsyncioTestCase):
+    """包了装饰器之后，正常路径行为不变（MockModel 脚本照原本跑）。"""
+
+    async def test_包了之后_run_照常完成(self):
+        config = AgentConfig(
+            model=ModelConfig(name="mock"), system_prompt="s",
+            tools=["read_file"], permission_mode="bypassPermissions",
+        )
+        loop = create_agent(
+            config=config, run_config=RunConfig(retry_attempts=2, max_turns=5),
+            approval=AutoApproveHandler(), presenter=NullPresenter(),
+            model=MockModel(["done"]),
+        )
+        run = Run(run_id="boot-retry", task="t", cwd=Path.cwd())
+        final = await loop.run(run, "t", "s")
+        self.assertEqual(final.content, "done")
+        self.assertEqual(loop.retry_count, 0)
+
+
 class TestBootstrap(unittest.IsolatedAsyncioTestCase):
     async def test_create_agent_end_to_end_with_mock(self):
         tmp = tempfile.mkdtemp()

@@ -135,6 +135,17 @@ class TestOverflow(unittest.TestCase):
 
 
 class TestStatusAndTextFallback(unittest.TestCase):
+    def test_传输层错误算网络(self):
+        """流读到一半连接被重置：SDK 不包装，这里必须补上分类。"""
+        e = translate_error(httpx.ReadError("connection reset by peer"))
+        self.assertIsInstance(e, NetworkModelError)
+        self.assertTrue(e.retryable)
+
+    def test_连接被拒算网络(self):
+        self.assertIsInstance(
+            translate_error(httpx.ConnectError("connection refused")), NetworkModelError
+        )
+
     def test_通用_503_算网络(self):
         e = translate_error(_status_error(APIStatusError, 503))
         self.assertIsInstance(e, NetworkModelError)
@@ -214,6 +225,28 @@ class TestAdapterGuard(unittest.IsolatedAsyncioTestCase):
     async def test_本地异常原样抛出(self):
         with self.assertRaises(ValueError):
             await self._stream_with(ValueError("bug in harness"))
+
+    async def test_流读到一半连接被重置(self):
+        """S4 场景：吐了几个 delta 后连接断 → 分类为网络错误（是否重试由策略层判）。"""
+        deltas: list[str] = []
+
+        async def fake_stream():
+            yield SimpleNamespace(
+                usage=None,
+                choices=[SimpleNamespace(
+                    delta=SimpleNamespace(content="hi", tool_calls=None),
+                    finish_reason=None,
+                )],
+            )
+            raise httpx.ReadError("connection reset by peer")
+
+        with mock.patch.object(
+            self.provider._client.chat.completions, "create",
+            new=mock.AsyncMock(return_value=fake_stream()),
+        ):
+            with self.assertRaises(NetworkModelError):
+                await self.provider.stream([], None, on_delta=lambda d: deltas.append(d.text))
+        self.assertEqual(deltas, ["hi"])
 
     async def test_迭代中途断流被翻译且保留已收_delta(self):
         deltas: list[str] = []
