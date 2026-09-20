@@ -10,33 +10,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mini_claude.config.run import RunConfig
 from mini_claude.core.protocols import HookToolDecision, ToolContext, ToolResult
 from mini_claude.core.run import Run, RunStatus
 from mini_claude.models.mock import MockModel
 from mini_claude.observability.stats import StatsLedger
 from mini_claude.runtime.hooks import BaseHook, HookDispatcher, RunSummaryHook
-from mini_claude.runtime.loop import AgentLoop
-from mini_claude.session.manager import SessionManager
-from mini_claude.tools.builtin import register_builtin_tools
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
-from mini_claude.tools.registry import ToolRegistry
-
-CAPS = {
-    "read_file": ToolCapabilities(read_only=True, plan_safe=True),
-    "write_file": ToolCapabilities(plan_safe=True),
-    "edit_file": ToolCapabilities(plan_safe=True),
-    "run_shell": ToolCapabilities(),
-    "grep_search": ToolCapabilities(read_only=True, plan_safe=True),
-    "list_files": ToolCapabilities(read_only=True, plan_safe=True),
-}
-TOOL_NAMES = list(CAPS)
-
-
-class AutoApprove:
-    async def ask(self, decision, tool, args) -> bool:
-        return True
+from tests import harness
 
 
 class FakeLedger:
@@ -140,9 +119,17 @@ class TestRunSummaryFormat(unittest.TestCase):
         self.assertEqual(lines2, ["1 次工具调用 · 1s"])
 
     def test_notify_failure_is_swallowed(self):
-        hook = RunSummaryHook(None, notify=lambda _: (_ for _ in ()).throw(RuntimeError("boom")))
+        """notify 抛异常（终端写不出去）要吞掉：汇总行丢了，总比整轮崩了强。"""
+        delivered: list[str] = []
+
+        def boom(line: str) -> None:
+            delivered.append(line)
+            raise RuntimeError("boom")
+
+        hook = RunSummaryHook(None, notify=boom)
         self.call(hook, "read_file", {"file_path": "a.py"})
-        self.run_end(hook)                     # 不抛就是通过
+        self.run_end(hook)                     # 不抛
+        self.assertEqual(len(delivered), 1, "确实走到了 notify（只是它自己炸了）")
 
     def test_integration_with_real_stats_ledger(self):
         """真实 StatsLedger：loop 的 after_model_call 记账，汇总行读同一份文件。"""
@@ -150,7 +137,7 @@ class TestRunSummaryFormat(unittest.TestCase):
         ledger = StatsLedger(path=Path(tmp) / "s.jsonl")
         lines = []
         loop = make_loop(
-            RecordingModel([[("read_file", {"file_path": "a.py"})], "done"]),
+            MockModel([[("read_file", {"file_path": "a.py"})], "done"]),
             hooks=[RunSummaryHook(ledger, notify=lines.append)],
             work=tmp,
         )
@@ -242,7 +229,7 @@ class TestHookErrorsDoNotBreakRun(unittest.TestCase):
         lines = []
         tmp = tempfile.mkdtemp()
         loop = make_loop(
-            RecordingModel([[("read_file", {"file_path": "a.py"})], "done"]),
+            MockModel([[("read_file", {"file_path": "a.py"})], "done"]),
             hooks=[Boom(), RunSummaryHook(None, notify=lines.append)],
             work=tmp,
         )
@@ -274,7 +261,7 @@ class TestSummaryLandsUnderCompletedLine(unittest.TestCase):
         presenter = RichPresenter(streaming=False, screen=screen)
         tmp = tempfile.mkdtemp()
         loop = make_loop(
-            RecordingModel([[("read_file", {"file_path": "a.py"})], "done"]),
+            MockModel([[("read_file", {"file_path": "a.py"})], "done"]),
             hooks=[RunSummaryHook(
                 None, notify=lambda line: screen.print(f"[dim]  {line}[/dim]"),
             )],
@@ -290,40 +277,9 @@ class TestSummaryLandsUnderCompletedLine(unittest.TestCase):
 
 # ── loop 集成的小工具 ───────────────────────────────────────
 
-class RecordingModel:
-    """按脚本返回；同时记录每次调用看到的 user 消息（对齐 test_hooks.py 的用法）。"""
-
-    def __init__(self, script):
-        self._model = MockModel(script)
-        self.seen_user_messages: list[str] = []
-
-    def _record(self, messages):
-        self.seen_user_messages += [m.content for m in messages if getattr(m, "role", "") == "user"]
-
-    async def complete(self, messages, tools=None):
-        self._record(messages)
-        return await self._model.complete(messages, tools)
-
-    async def stream(self, messages, tools=None, on_delta=None):
-        self._record(messages)
-        return await self._model.stream(messages, tools, on_delta)
-
-
 def make_loop(model, hooks, work):
-    registry = ToolRegistry()
-    register_builtin_tools(registry)
-    Path(work, "a.py").write_text("print(1)\n")
-    return AgentLoop(
-        model=model,
-        registry=registry,
-        executor=ToolExecutor(registry),
-        policy=DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS),
-        approval=AutoApprove(),
-        session_factory=SessionManager,
-        tool_names=TOOL_NAMES,
-        run_config=RunConfig(),
-        hooks=HookDispatcher(hooks),
-    )
+    Path(work, "a.py").write_text("print(1)\n")   # read_file 要读得到东西
+    return harness.make_loop(model, hooks=hooks)
 
 
 def make_run(work):

@@ -22,19 +22,9 @@ from mini_claude.models.mock import MockModel
 from mini_claude.runtime.loop import AgentLoop
 from mini_claude.session.manager import SessionManager
 from mini_claude.tools.base import BuiltinTool
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
+from mini_claude.tools.permissions import ToolCapabilities
 from mini_claude.tools.registry import ToolRegistry
-
-
-class _HangingModel:
-    """一上来就卡住（模拟"模型调用中"）。没有任何 delta。"""
-
-    async def complete(self, messages, tools=None):
-        await asyncio.sleep(3600)
-
-    async def stream(self, messages, tools=None, on_delta=None):
-        await asyncio.sleep(3600)
+from tests import harness
 
 
 class _StreamThenHangModel:
@@ -65,13 +55,6 @@ def _hanging_tool(name: str) -> BuiltinTool:
     )
 
 
-class _Approval:
-    async def ask(self, decision, tool, args) -> bool:
-        return True
-
-    last_note = ""
-
-
 class _Case(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.mkdtemp()
@@ -85,15 +68,9 @@ class _Case(unittest.IsolatedAsyncioTestCase):
         # 两者分开是为了让别的用例能注册自己的工具（只有一个 registry）
         for name in hang_tools:
             self.registry.register(_hanging_tool(name))
-        return AgentLoop(
-            model=model,
+        return harness.make_loop(
+            model,
             registry=self.registry,
-            executor=ToolExecutor(self.registry),
-            policy=DefaultPermissionPolicy(
-                mode="bypassPermissions", capabilities=self.registry.capabilities()
-            ),
-            approval=_Approval(),
-            session_factory=SessionManager,
             tool_names=list(tools),
             run_config=run_config or RunConfig(timeout_s=None),
             event_sink=self.events.append,
@@ -160,7 +137,7 @@ class TestInterruptPositions(_Case):
         self.assertEqual(self.runs()[-1].error, "interrupted")
 
     async def test_模型调用中中断不凭空造assistant(self):
-        loop = self.make_loop(_HangingModel())
+        loop = self.make_loop(harness.HangingModel())
         session = await self._cancel_mid_run(loop)
 
         self.assertEqual([m.role for m in session.history], ["system", "user"])
@@ -285,57 +262,28 @@ class TestReplKeepsHistory(unittest.IsolatedAsyncioTestCase):
     """REPL：不再整轮回滚，且中断后的历史照常落盘（W6-T9 需求 §5.4）。"""
 
     async def _run_repl(self, answers):
-        from mini_claude.entrypoints import repl
+        async def _cancel(loop, task, session):
+            session.add_user(task)          # 用户这句已经进历史
+            loop.session = session
+            raise asyncio.CancelledError    # 与 ESC 同一条路径
 
-        class _CancelLoop:
-            model_name = "mock"
-            permission_mode = "default"
-            _policy = None
-            stats_ledger = None
-
-            def __init__(self) -> None:
-                self.session = SessionManager("sys")
-
-            async def run(self, run, task, prompt, session=None, run_config=None):
-                session.add_user(task)      # 用户这句已经进历史
-                self.session = session
-                raise asyncio.CancelledError   # 与 ESC 同一条路径
-
-        queue = iter(answers)
-
-        def fake_input(_prompt=""):
-            try:
-                nxt = next(queue)
-            except StopIteration:
-                raise EOFError
-            return nxt
-
-        printed: list[str] = []
-        fake = _CancelLoop()
-        with mock.patch.object(repl, "_HAS_PT", False), \
-             mock.patch("mini_claude.entrypoints.ui.render_logo"), \
-             mock.patch.object(repl, "save_session") as saved, \
-             mock.patch.object(repl, "load_session_data", return_value=None), \
-             mock.patch.object(repl._console, "print",
-                               side_effect=lambda *a, **k: printed.append(str(a[0]) if a else "")), \
-             mock.patch("builtins.input", side_effect=fake_input):
-            await repl.run_repl(fake, "sys")
-        return printed, saved, fake.session
+        return await harness.run_repl_once(answers, on_run=_cancel)
 
     async def test_中断后历史保留且落盘(self):
-        printed, saved, session = await self._run_repl(["做点事", "exit"])
+        result = await self._run_repl(["做点事", "exit"])
 
-        self.assertTrue(any("已中断（本轮已保留" in line for line in printed), printed)
-        self.assertTrue(saved.called, "中断后的历史也要落盘（旧实现 continue 掉了）")
+        self.assertTrue(
+            any("已中断（本轮已保留" in line for line in result.printed), result.printed
+        )
+        self.assertTrue(result.saved.called, "中断后的历史也要落盘（旧实现 continue 掉了）")
         self.assertIn(
-            "做点事", [m.content for m in session.history if isinstance(m, UserMessage)],
+            "做点事",
+            [m.content for m in result.session.history if isinstance(m, UserMessage)],
             "用户那句不该被回滚掉",
         )
 
     async def test_回滚代码真的没了(self):
         """钉住"不再回滚"：`SessionManager.replace` 在中断路径上不该被调用。"""
-        from mini_claude.entrypoints import repl
-
         with mock.patch.object(SessionManager, "replace") as replaced:
             await self._run_repl(["做点事", "exit"])
         self.assertFalse(replaced.called, "中断不该整轮盖掉历史")

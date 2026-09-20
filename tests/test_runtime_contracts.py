@@ -35,6 +35,7 @@ from mini_claude.tools.builtin import register_builtin_tools
 from mini_claude.tools.executor import ToolExecutor
 from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
 from mini_claude.tools.registry import ToolRegistry
+from tests import harness
 
 PKG = Path(protocols.__file__).resolve().parent.parent      # mini_claude/
 LOOP_SRC = PKG / "runtime" / "loop.py"
@@ -204,21 +205,11 @@ class TestLoopCollaboratorsAreReplaceable(unittest.IsolatedAsyncioTestCase):
         register_builtin_tools(self.registry)
 
     def make_loop(self, **overrides) -> AgentLoop:
-        kwargs = dict(
-            model=MockModel(["done"]),
-            registry=self.registry,
-            executor=ToolExecutor(self.registry),
-            policy=DefaultPermissionPolicy(
-                mode="bypassPermissions",
-                capabilities=self.registry.capabilities(),
-            ),
-            approval=_FakeApproval(),
-            session_factory=SessionManager,
-            tool_names=["read_file"],
-            run_config=RunConfig(),
-        )
-        kwargs.update(overrides)
-        return AgentLoop(**kwargs)
+        """标准栈 + 逐个换替身（本文件专测"协作对象可替换"，所以默认全用真实现）。"""
+        overrides.setdefault("registry", self.registry)
+        overrides.setdefault("approval", _FakeApproval())
+        overrides.setdefault("tool_names", ["read_file"])
+        return harness.make_loop(overrides.pop("model", MockModel(["done"])), **overrides)
 
     def make_run(self) -> Run:
         return Run(run_id="c1", task="t", cwd=Path(self.tmp))

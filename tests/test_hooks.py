@@ -9,33 +9,13 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mini_claude.config.run import RunConfig
 from mini_claude.core.protocols import HookToolDecision, ToolContext, ToolResult
 from mini_claude.core.run import Run, RunStatus
 from mini_claude.models.mock import MockModel
 from mini_claude.runtime.hooks import BaseHook, HookDispatcher, _matches
-from mini_claude.runtime.loop import AgentLoop
-from mini_claude.session.manager import SessionManager
-from mini_claude.tools.builtin import register_builtin_tools
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, PermissionRule, ToolCapabilities
-from mini_claude.tools.registry import ToolRegistry
-
-CAPS = {
-    "read_file": ToolCapabilities(read_only=True, plan_safe=True),
-    "write_file": ToolCapabilities(plan_safe=True),
-    "edit_file": ToolCapabilities(plan_safe=True),
-    "run_shell": ToolCapabilities(),
-    "grep_search": ToolCapabilities(read_only=True, plan_safe=True),
-    "list_files": ToolCapabilities(read_only=True, plan_safe=True),
-}
-TOOL_NAMES = ["read_file", "write_file", "edit_file", "run_shell", "grep_search", "list_files"]
-
-
-class AutoApprove:
-    async def ask(self, decision, tool, args) -> bool:
-        return True
-
+from mini_claude.tools.permissions import PermissionRule
+from tests import harness
+from tests.harness import RecordingModel
 
 # ── matcher 规则（单元） ─────────────────────────────────────
 
@@ -140,41 +120,14 @@ class TestDispatcher(unittest.TestCase):
 
 # ── loop 集成 ────────────────────────────────────────────────
 
-class RecordingModel(MockModel):
-    """MockModel 包装：记录每次收到的最新的用户消息（验证注入）。"""
-
-    def __init__(self, script):
-        super().__init__(script)
-        self.seen_user_messages: list[str] = []
-
-    async def complete(self, messages, tools=None):
-        from mini_claude.core.messages import UserMessage
-        self.seen_user_messages = [m.content for m in messages if isinstance(m, UserMessage)]
-        return await super().complete(messages, tools)
-
-
 class TestHooksIntegration(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp()
         self.work = Path(self.tmp) / "task"
         self.work.mkdir()
-        self.registry = ToolRegistry()
-        register_builtin_tools(self.registry)
-        self.executor = ToolExecutor(self.registry)
 
     def make_loop(self, model, hooks=None, mode="bypassPermissions", rules=None):
-        policy = DefaultPermissionPolicy(mode=mode, rules=rules, capabilities=CAPS)
-        return AgentLoop(
-            model=model,
-            registry=self.registry,
-            executor=self.executor,
-            policy=policy,
-            approval=AutoApprove(),
-            session_factory=SessionManager,
-            tool_names=TOOL_NAMES,
-            run_config=RunConfig(),
-            hooks=HookDispatcher(hooks),
-        )
+        return harness.make_loop(model, hooks=hooks, mode=mode, rules=rules)
 
     def make_run(self, task="do the thing"):
         return Run(run_id="h1", task=task, cwd=self.work)
@@ -241,7 +194,7 @@ class TestHooksIntegration(unittest.IsolatedAsyncioTestCase):
         loop = self.make_loop(model, hooks=[InjectHook()])
         await loop.run(self.make_run(), "write a function", "You are a coding agent.")
 
-        self.assertTrue(any("FOLLOW: use 4-space indentation" in u for u in model.seen_user_messages))
+        self.assertTrue(any("FOLLOW: use 4-space indentation" in u for u in model.users()))
 
     async def test_after_tool_call_audit(self):
         class AuditHook(BaseHook):

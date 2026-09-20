@@ -4,32 +4,11 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from mini_claude.config.run import RunConfig
 from mini_claude.core.protocols import Delta
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
 from mini_claude.models.openai import _accumulate_stream
-from mini_claude.runtime.loop import AgentLoop
-from mini_claude.session.manager import SessionManager
-from mini_claude.tools.builtin import register_builtin_tools
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
-from mini_claude.tools.registry import ToolRegistry
-
-CAPS = {
-    "read_file": ToolCapabilities(read_only=True, plan_safe=True),
-    "write_file": ToolCapabilities(plan_safe=True),
-    "edit_file": ToolCapabilities(plan_safe=True),
-    "run_shell": ToolCapabilities(),
-    "grep_search": ToolCapabilities(read_only=True, plan_safe=True),
-    "list_files": ToolCapabilities(read_only=True, plan_safe=True),
-}
-TOOL_NAMES = list(CAPS)
-
-
-class AutoApprove:
-    async def ask(self, d, t, a):
-        return True
+from tests import harness
 
 
 def _chunk(content=None, finish=None, tool_calls=None):
@@ -95,19 +74,9 @@ class TestLoopStreaming(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         self.work = Path(self.tmp) / "task"
         self.work.mkdir()
-        self.registry = ToolRegistry()
-        register_builtin_tools(self.registry)
-        self.executor = ToolExecutor(self.registry)
 
     def make_loop(self, model, deltas, streaming=True):
-        policy = DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS)
-        return AgentLoop(
-            model=model, registry=self.registry, executor=self.executor,
-            policy=policy, approval=AutoApprove(), tool_names=TOOL_NAMES,
-            session_factory=SessionManager,
-            run_config=RunConfig(),
-            delta_sink=deltas.append if streaming else None,
-        )
+        return harness.make_loop(model, delta_sink=deltas.append if streaming else None)
 
     async def test_stream_deltas_received_and_complete(self):
         deltas: list[Delta] = []

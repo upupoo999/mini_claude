@@ -3,15 +3,15 @@ import unittest
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from mini_claude.core.protocols import Tool, ToolResult
+from mini_claude.core.protocols import ToolResult
 from mini_claude.tools.permissions import (
     DefaultPermissionPolicy,
     PermissionRule,
-    ToolCapabilities,
     is_dangerous,
     is_outside_workspace,
     is_system_modify,
 )
+from tests import harness
 
 
 @dataclass
@@ -23,13 +23,10 @@ class FakeTool:
         return ToolResult(ok=True, output="ok")
 
 
-CAPS = {
-    "read_file": ToolCapabilities(read_only=True, plan_safe=True, concurrency_safe=True),
-    "list_files": ToolCapabilities(read_only=True, plan_safe=True, concurrency_safe=True),
-    "write_file": ToolCapabilities(plan_safe=True),
-    "edit_file": ToolCapabilities(plan_safe=True),
-    "run_shell": ToolCapabilities(),
-}
+# 只读工具这里是并发安全的（权限判定与并发无关，但保持与真实工具一致）
+CAPS = harness.caps(
+    "read_file", "list_files", "write_file", "edit_file", "run_shell", concurrent=True
+)
 
 
 class TestPermissions(unittest.TestCase):

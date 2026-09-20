@@ -18,21 +18,13 @@ from mini_claude.config.run import RunConfig
 from mini_claude.core.protocols import ToolContext, ToolResult
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
-from mini_claude.runtime.loop import AgentLoop
-from mini_claude.session.manager import SessionManager
 from mini_claude.tools.base import BuiltinTool
-from mini_claude.tools.builtin import make_bash_tool, register_builtin_tools
+from mini_claude.tools.builtin import make_bash_tool
 from mini_claude.tools.executor import ToolExecutor
 from mini_claude.tools.mcp.adapter import _capabilities
-from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
+from mini_claude.tools.permissions import ToolCapabilities
 from mini_claude.tools.registry import ToolRegistry
-
-
-class _Approval:
-    last_note = ""
-
-    async def ask(self, decision, tool, args) -> bool:
-        return True
+from tests import harness
 
 
 def _slow_tool(name: str, seconds: float, timeout_s: float | None, *, raises=None) -> BuiltinTool:
@@ -120,15 +112,9 @@ class TestRunContinuesAfterToolTimeout(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.mkdtemp()
         registry = ToolRegistry()
         registry.register(_slow_tool("slow", 1.0, 0.1))
-        loop = AgentLoop(
-            model=MockModel([[("slow", {})], "switched strategy"]),
+        loop = harness.make_loop(
+            MockModel([[("slow", {})], "switched strategy"]),
             registry=registry,
-            executor=ToolExecutor(registry),
-            policy=DefaultPermissionPolicy(
-                mode="bypassPermissions", capabilities=registry.capabilities()
-            ),
-            approval=_Approval(),
-            session_factory=SessionManager,
             tool_names=["slow"],
             run_config=RunConfig(max_turns=5),
         )

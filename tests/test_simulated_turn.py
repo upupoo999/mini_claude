@@ -15,30 +15,12 @@ from mini_claude.core.events import (
     ToolCallCompleted,
     ToolCallStarted,
 )
-from mini_claude.core.protocols import ToolContext, ToolResult
 from mini_claude.core.run import Run, RunStatus
 from mini_claude.models.mock import MockModel
-from mini_claude.runtime.loop import AgentLoop, RunAborted
+from mini_claude.runtime.loop import RunAborted
 from mini_claude.session.manager import SessionManager
-from mini_claude.tools.builtin import register_builtin_tools
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, PermissionRule, ToolCapabilities
-from mini_claude.tools.registry import ToolRegistry
-
-CAPS = {
-    "read_file": ToolCapabilities(read_only=True, plan_safe=True),
-    "write_file": ToolCapabilities(plan_safe=True),
-    "edit_file": ToolCapabilities(plan_safe=True),
-    "run_shell": ToolCapabilities(),
-    "grep_search": ToolCapabilities(read_only=True, plan_safe=True),
-    "list_files": ToolCapabilities(read_only=True, plan_safe=True),
-}
-TOOL_NAMES = ["read_file", "write_file", "edit_file", "run_shell", "grep_search", "list_files"]
-
-
-class AutoApprove:
-    async def ask(self, decision, tool, args) -> bool:
-        return True
+from mini_claude.tools.permissions import PermissionRule
+from tests import harness
 
 
 class TestAgentLoop(unittest.IsolatedAsyncioTestCase):
@@ -46,21 +28,10 @@ class TestAgentLoop(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         self.work = Path(self.tmp) / "task"
         self.work.mkdir()
-        self.registry = ToolRegistry()
-        register_builtin_tools(self.registry)
-        self.executor = ToolExecutor(self.registry)
 
     def make_loop(self, model, mode="bypassPermissions", rules=None, run_config=None, events=None):
-        policy = DefaultPermissionPolicy(mode=mode, rules=rules, capabilities=CAPS)
-        return AgentLoop(
-            model=model,
-            registry=self.registry,
-            executor=self.executor,
-            policy=policy,
-            approval=AutoApprove(),
-            session_factory=SessionManager,
-            tool_names=TOOL_NAMES,
-            run_config=run_config or RunConfig(),
+        return harness.make_loop(
+            model, mode=mode, rules=rules, run_config=run_config,
             event_sink=(events.append if events is not None else None),
         )
 
@@ -179,9 +150,6 @@ class TestFullStack(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         self.work = Path(self.tmp) / "task"
         self.work.mkdir()
-        self.registry = ToolRegistry()
-        register_builtin_tools(self.registry)
-        self.executor = ToolExecutor(self.registry)
 
     async def test_loop_with_assembler_and_recorder(self):
         from mini_claude.context.assembler import ContextAssembler
@@ -196,17 +164,11 @@ class TestFullStack(unittest.IsolatedAsyncioTestCase):
         assembler = ContextAssembler()
         assembler.add_source(FakeSource())
 
-        policy = DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS)
         model = MockModel([
             [("run_shell", {"command": "echo hi"})],
             "done",
         ])
-        loop = AgentLoop(
-            model=model, registry=self.registry, executor=self.executor,
-            policy=policy, approval=AutoApprove(), tool_names=TOOL_NAMES,
-            session_factory=SessionManager,
-            run_config=RunConfig(), event_sink=recorder, assembler=assembler,
-        )
+        loop = harness.make_loop(model, event_sink=recorder, assembler=assembler)
         run = Run(run_id="fullstack1", task="say hi", cwd=self.work)
         final = await loop.run(run, "say hi", "You are a coding agent.")
         self.assertEqual(final.content, "done")
@@ -224,22 +186,13 @@ class TestSessionReuse(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         self.work = Path(self.tmp) / "task"
         self.work.mkdir()
-        self.registry = ToolRegistry()
-        register_builtin_tools(self.registry)
-        self.executor = ToolExecutor(self.registry)
 
     async def test_multiturn_keeps_history(self):
-        policy = DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS)
         model = MockModel([
             "收到：我叫小明",
             "你叫小明",     # 第二轮依赖第一轮历史
         ])
-        loop = AgentLoop(
-            model=model, registry=self.registry, executor=self.executor,
-            policy=policy, approval=AutoApprove(), tool_names=TOOL_NAMES,
-            session_factory=SessionManager,
-            run_config=RunConfig(),
-        )
+        loop = harness.make_loop(model)
         session = SessionManager("You are a coding agent.")
         r1 = Run(run_id="r1", task="我叫小明，记住", cwd=self.work)
         await loop.run(r1, "我叫小明，记住", "You are a coding agent.", session=session)
@@ -261,19 +214,10 @@ class TestSessionIndependent(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         self.work = Path(self.tmp) / "task"
         self.work.mkdir()
-        self.registry = ToolRegistry()
-        register_builtin_tools(self.registry)
-        self.executor = ToolExecutor(self.registry)
 
     async def test_fresh_session_per_run(self):
-        policy = DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS)
         model = MockModel(["done1", "done2"])
-        loop = AgentLoop(
-            model=model, registry=self.registry, executor=self.executor,
-            policy=policy, approval=AutoApprove(), tool_names=TOOL_NAMES,
-            session_factory=SessionManager,
-            run_config=RunConfig(),
-        )
+        loop = harness.make_loop(model)
         r1 = Run(run_id="r1", task="t1", cwd=self.work)
         await loop.run(r1, "t1", "sys")
         r2 = Run(run_id="r2", task="t2", cwd=self.work)

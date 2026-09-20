@@ -7,37 +7,16 @@
 """
 import asyncio
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
-from mini_claude.config.run import RunConfig
 from mini_claude.core.messages import ToolMessage
 from mini_claude.core.protocols import ToolContext, ToolResult
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
-from mini_claude.runtime.loop import AgentLoop
-from mini_claude.session.manager import SessionManager
 from mini_claude.tools.base import BuiltinTool
-from mini_claude.tools.builtin import register_builtin_tools
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
-from mini_claude.tools.registry import ToolRegistry
-
-CAPS = {
-    "read_file": ToolCapabilities(read_only=True, plan_safe=True, concurrency_safe=True),
-    "write_file": ToolCapabilities(plan_safe=True),
-    "edit_file": ToolCapabilities(plan_safe=True),
-    "run_shell": ToolCapabilities(),
-    "grep_search": ToolCapabilities(read_only=True, plan_safe=True, concurrency_safe=True),
-    "list_files": ToolCapabilities(read_only=True, plan_safe=True, concurrency_safe=True),
-}
-TOOL_NAMES = list(CAPS)
-
-
-class AutoApprove:
-    async def ask(self, d, t, a):
-        return True
+from mini_claude.tools.permissions import ToolCapabilities
+from tests import harness
 
 
 def make_depth_tool(name: str, state: dict, delay: float = 0.15) -> BuiltinTool:
@@ -76,19 +55,14 @@ class TestControlledParallelism(unittest.IsolatedAsyncioTestCase):
         self.tmp = tempfile.mkdtemp()
         self.work = Path(self.tmp) / "task"
         self.work.mkdir()
-        self.registry = ToolRegistry()
-        register_builtin_tools(self.registry)
-        self.executor = ToolExecutor(self.registry)
 
     def make_loop(self, model, extra_tools=()):
-        for t in extra_tools:
-            self.registry.register(t)
-        policy = DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS)
-        return AgentLoop(
-            model=model, registry=self.registry, executor=self.executor,
-            policy=policy, approval=AutoApprove(), tool_names=TOOL_NAMES + [t.name for t in extra_tools],
-            session_factory=SessionManager,
-            run_config=RunConfig(),
+        # 这个文件测的就是并行：只读工具要真的声明成 concurrency_safe
+        return harness.make_loop(
+            model,
+            registry=harness.builtin_registry(*extra_tools),
+            tool_names=harness.TOOL_NAMES + [t.name for t in extra_tools],
+            capabilities=harness.caps(*harness.TOOL_NAMES, concurrent=True),
         )
 
     def tool_outputs_in_order(self, loop):

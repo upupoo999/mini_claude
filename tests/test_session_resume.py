@@ -11,7 +11,6 @@ from mini_claude.core.todos import parse_todos, render_reminder
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
 from mini_claude.entrypoints.cli import resolve_resume
-from mini_claude.runtime.loop import AgentLoop
 from mini_claude.session.manager import SessionManager
 from mini_claude.session.store import (
     SESSION_SCHEMA_VERSION,
@@ -20,25 +19,7 @@ from mini_claude.session.store import (
     load_session_data,
     save_session,
 )
-from mini_claude.tools.builtin import register_builtin_tools
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
-from mini_claude.tools.registry import ToolRegistry
-
-CAPS = {
-    "read_file": ToolCapabilities(read_only=True, plan_safe=True),
-    "write_file": ToolCapabilities(plan_safe=True),
-    "edit_file": ToolCapabilities(plan_safe=True),
-    "run_shell": ToolCapabilities(),
-    "grep_search": ToolCapabilities(read_only=True, plan_safe=True),
-    "list_files": ToolCapabilities(read_only=True, plan_safe=True),
-}
-TOOL_NAMES = list(CAPS)
-
-
-class AutoApprove:
-    async def ask(self, d, t, a):
-        return True
+from tests import harness
 
 
 class TestSessionResume(unittest.IsolatedAsyncioTestCase):
@@ -49,14 +30,7 @@ class TestSessionResume(unittest.IsolatedAsyncioTestCase):
         self.work.mkdir()
 
     def make_loop(self, model):
-        registry = ToolRegistry()
-        register_builtin_tools(registry)
-        return AgentLoop(
-            model=model, registry=registry, executor=ToolExecutor(registry),
-            policy=DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS),
-            approval=AutoApprove(), tool_names=TOOL_NAMES, run_config=RunConfig(),
-            session_factory=SessionManager,
-        )
+        return harness.make_loop(model)
 
     def test_store_roundtrip_and_restore(self):
         """save → load → restore：消息类型与内容保持一致。"""

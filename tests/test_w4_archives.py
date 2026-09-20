@@ -14,25 +14,8 @@ from mini_claude.context.archiver import CompactArchiver
 from mini_claude.context.assembler import ContextAssembler
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
-from mini_claude.runtime.loop import AgentLoop
 from mini_claude.session.manager import SessionManager
-from mini_claude.tools.builtin import register_builtin_tools
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
-from mini_claude.tools.registry import ToolRegistry
-
-CAPS = {
-    "read_file": ToolCapabilities(read_only=True, plan_safe=True),
-    "run_shell": ToolCapabilities(),
-    "grep_search": ToolCapabilities(read_only=True, plan_safe=True),
-    "list_files": ToolCapabilities(read_only=True, plan_safe=True),
-}
-TOOL_NAMES = list(CAPS)
-
-
-class AutoApprove:
-    async def ask(self, decision, tool, args) -> bool:
-        return True
+from tests import harness
 
 
 class _RecordingAssembler:
@@ -64,17 +47,9 @@ class TestLoopBindsNamespace(unittest.IsolatedAsyncioTestCase):
         self.tmp = Path(tempfile.mkdtemp())
         self.work = self.tmp / "task"
         self.work.mkdir()
-        registry = ToolRegistry()
-        register_builtin_tools(registry)
         self.assembler = _RecordingAssembler()
-        self.loop = AgentLoop(
-            model=MockModel(["ok-1", "ok-2"]),
-            registry=registry,
-            executor=ToolExecutor(registry),
-            policy=DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS),
-            approval=AutoApprove(),
-            session_factory=SessionManager,
-            tool_names=TOOL_NAMES,
+        self.loop = harness.make_loop(
+            MockModel(["ok-1", "ok-2"]),
             run_config=RunConfig(max_turns=5),
             assembler=self.assembler,
         )
@@ -100,21 +75,13 @@ class TestTwoSessionsIsolated(unittest.IsolatedAsyncioTestCase):
             compress_turns=3, compress_force_turns=999,
             keep_recent_turns=2, compress_cooldown=0,
         )
-        registry = ToolRegistry()
-        register_builtin_tools(registry)
         self.assembler = ContextAssembler(
             config=self.cfg,
             archiver=CompactArchiver(paths=self.paths, cwd=self.work),
         )
-        self.loop = AgentLoop(
+        self.loop = harness.make_loop(
             # 两个会话各 4 轮，每轮一次模型调用
-            model=MockModel(["a1", "a2", "a3", "a4"] * 2),
-            registry=registry,
-            executor=ToolExecutor(registry),
-            policy=DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS),
-            approval=AutoApprove(),
-            session_factory=SessionManager,
-            tool_names=TOOL_NAMES,
+            MockModel(["a1", "a2", "a3", "a4"] * 2),
             run_config=self.cfg,
             assembler=self.assembler,
         )

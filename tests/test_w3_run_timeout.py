@@ -23,19 +23,9 @@ from mini_claude.models.mock import MockModel
 from mini_claude.runtime.loop import AgentLoop, RunAborted
 from mini_claude.session.manager import SessionManager
 from mini_claude.tools.base import BuiltinTool
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
+from mini_claude.tools.permissions import ToolCapabilities
 from mini_claude.tools.registry import ToolRegistry
-
-
-class _HangingModel:
-    """第一次调用卡住不返回（模拟模型/网络挂死）。"""
-
-    async def complete(self, messages, tools=None):
-        await asyncio.sleep(3600)
-
-    async def stream(self, messages, tools=None, on_delta=None):
-        await asyncio.sleep(3600)
+from tests import harness
 
 
 class _SlowThenDoneModel:
@@ -49,19 +39,6 @@ class _SlowThenDoneModel:
         await asyncio.sleep(self._delay)
         from mini_claude.core.protocols import ModelResponse
         return ModelResponse(content="done", tool_calls=(), finish_reason="stop")
-
-
-class _Approval:
-    def __init__(self, think: float = 0.0) -> None:
-        self.think = think
-        self.calls = 0
-        self.last_note = ""
-
-    async def ask(self, decision, tool, args) -> bool:
-        self.calls += 1
-        if self.think:
-            await asyncio.sleep(self.think)   # 模拟用户思考（异步等待，事件循环仍在转）
-        return True
 
 
 def _hanging_tool(name: str) -> BuiltinTool:
@@ -82,17 +59,13 @@ class _LoopCase(unittest.IsolatedAsyncioTestCase):
         self.events: list = []
 
     def make_loop(self, model, tool_names=(), run_config=None, approval=None) -> AgentLoop:
-        return AgentLoop(
-            model=model,
+        return harness.make_loop(
+            model,
             registry=self.registry,
-            executor=ToolExecutor(self.registry),
-            policy=DefaultPermissionPolicy(
-                mode="bypassPermissions", capabilities=self.registry.capabilities()
-            ),
-            approval=approval or _Approval(),
-            session_factory=SessionManager,
             tool_names=list(tool_names),
-            run_config=run_config or RunConfig(),
+            capabilities=self.registry.capabilities(),
+            approval=approval or harness.AutoApprove(),
+            run_config=run_config,
             event_sink=self.events.append,
         )
 
@@ -166,7 +139,7 @@ class TestCliTimeoutResolution(unittest.TestCase):
 
 class TestRunLevelTimeout(_LoopCase):
     async def test_hanging_model_aborts_run(self):
-        loop = self.make_loop(_HangingModel(), run_config=RunConfig(timeout_s=0.2))
+        loop = self.make_loop(harness.HangingModel(), run_config=RunConfig(timeout_s=0.2))
         run = Run(run_id="t5a", task="t", cwd=Path(self.tmp))
 
         with self.assertRaises(RunAborted) as ctx:
@@ -176,7 +149,7 @@ class TestRunLevelTimeout(_LoopCase):
         self.assertEqual(run.status, RunStatus.ABORTED)
 
     async def test_abort_emits_run_completed_once(self):
-        loop = self.make_loop(_HangingModel(), run_config=RunConfig(timeout_s=0.2))
+        loop = self.make_loop(harness.HangingModel(), run_config=RunConfig(timeout_s=0.2))
         run = Run(run_id="t5b", task="t", cwd=Path(self.tmp))
         with self.assertRaises(RunAborted):
             await loop.run(run, "t", "s")
@@ -240,18 +213,15 @@ class TestRunLevelTimeout(_LoopCase):
         ))
         # 留足余量（避免机器负载导致偶发）：审批等待 1.2s 远超 0.8s 的期限 ——
         # 若不豁免必然在审批期间超时；豁免后恢复时还剩完整的 0.8s 预算。
-        approval = _Approval(think=1.2)
+        approval = harness.AutoApprove(think=1.2)
 
-        loop = AgentLoop(
-            model=MockModel([[("needs_ask", {})], "done"]),
+        loop = harness.make_loop(
+            MockModel([[("needs_ask", {})], "done"]),
             registry=self.registry,
-            executor=ToolExecutor(self.registry),
-            policy=DefaultPermissionPolicy(
-                mode="default", capabilities=self.registry.capabilities()
-            ),
-            approval=approval,
-            session_factory=SessionManager,
             tool_names=["needs_ask"],
+            capabilities=self.registry.capabilities(),
+            mode="default",
+            approval=approval,
             run_config=RunConfig(timeout_s=0.8),   # 比审批思考时间短
             event_sink=self.events.append,
         )

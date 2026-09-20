@@ -3,9 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from mini_claude.bootstrap.system_prompt import DEFAULT_SYSTEM_PROMPT, execute_plan_section, plan_mode_section
+from mini_claude.bootstrap.system_prompt import execute_plan_section, plan_mode_section
 from mini_claude.entrypoints.plan import PlanState, generate_plan_path
-from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
+from mini_claude.tools.permissions import DefaultPermissionPolicy
+from tests import harness
 
 
 class FakeTool:
@@ -17,14 +18,7 @@ class FakeTool:
         return None
 
 
-CAPS = {
-    "read_file": ToolCapabilities(read_only=True, plan_safe=True),
-    "grep_search": ToolCapabilities(read_only=True, plan_safe=True),
-    "list_files": ToolCapabilities(read_only=True, plan_safe=True),
-    "write_file": ToolCapabilities(plan_safe=True),
-    "edit_file": ToolCapabilities(plan_safe=True),
-    "run_shell": ToolCapabilities(),
-}
+CAPS = harness.caps("read_file", "grep_search", "list_files", "write_file", "edit_file", "run_shell")
 
 
 class TestPlanState(unittest.TestCase):

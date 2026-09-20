@@ -18,20 +18,8 @@ from mini_claude.core.messages import SystemMessage
 from mini_claude.core.protocols import Delta, ModelResponse, Usage
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
-from mini_claude.runtime.loop import AgentLoop
 from mini_claude.session.manager import SessionManager
-from mini_claude.tools.builtin import register_builtin_tools
-from mini_claude.tools.executor import ToolExecutor
-from mini_claude.tools.permissions import DefaultPermissionPolicy, ToolCapabilities
-from mini_claude.tools.registry import ToolRegistry
-
-CAPS = {"run_shell": ToolCapabilities()}
-TOOL_NAMES = list(CAPS)
-
-
-class AutoApprove:
-    async def ask(self, decision, tool, args) -> bool:
-        return True
+from tests import harness
 
 
 class FixedUsageModel:
@@ -127,16 +115,8 @@ class TestSessionRevision(unittest.TestCase):
 class TestLoopBindsStatePerSession(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = Path(tempfile.mkdtemp())
-        registry = ToolRegistry()
-        register_builtin_tools(registry)
-        self.loop = AgentLoop(
-            model=MockModel(["ok-1", "ok-2", "ok-3", "ok-4"]),
-            registry=registry,
-            executor=ToolExecutor(registry),
-            policy=DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS),
-            approval=AutoApprove(),
-            session_factory=SessionManager,
-            tool_names=TOOL_NAMES,
+        self.loop = harness.make_loop(
+            MockModel(["ok-1", "ok-2", "ok-3", "ok-4"]),
             run_config=RunConfig(max_turns=5),
             state_factory=CompressionState,
         )
@@ -218,13 +198,8 @@ class TestLoopBindsStatePerSession(unittest.IsolatedAsyncioTestCase):
                 paths=StoragePaths(root=self.tmp / "home"), cwd=self.tmp
             ),
         )
-        loop = AgentLoop(
-            model=FixedUsageModel(29000),
-            registry=ToolRegistry(),
-            executor=ToolExecutor(ToolRegistry()),
-            policy=DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS),
-            approval=AutoApprove(),
-            session_factory=SessionManager,
+        loop = harness.make_loop(
+            FixedUsageModel(29000),
             tool_names=[],
             run_config=RunConfig(max_context_window=32000, compress_turns=999,
                                  keep_recent_turns=1),
@@ -247,16 +222,7 @@ class TestLoopBindsStatePerSession(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_无_state_factory_时不报错(self):
-        loop = AgentLoop(
-            model=MockModel(["ok"]),
-            registry=ToolRegistry(),
-            executor=ToolExecutor(ToolRegistry()),
-            policy=DefaultPermissionPolicy(mode="bypassPermissions", capabilities=CAPS),
-            approval=AutoApprove(),
-            session_factory=SessionManager,
-            tool_names=[],
-            run_config=RunConfig(max_turns=2),
-        )
+        loop = harness.make_loop(MockModel(["ok"]), tool_names=[], run_config=RunConfig(max_turns=2))
         s = SessionManager("sys", session_id="s-a")
         await loop.run(Run(run_id="r", task="hi", cwd=self.tmp), "hi", "sys", session=s)
         self.assertIsNone(s.state)
