@@ -21,6 +21,7 @@ from mini_claude.config.paths import (
     safe_storage_id,
 )
 from mini_claude.core.messages import Message, UserMessage
+from mini_claude.core.todos import is_todo_reminder, user_turns
 from mini_claude.core.serialization import message_from_dict, message_to_dict
 
 #: 会话文件格式版本。缺该字段的旧文件按 v1 处理（向后兼容）。
@@ -94,9 +95,11 @@ def save_session(
     meta.setdefault("created_at", old_meta.get("created_at") or time.time())
     meta["updated_at"] = time.time()
     meta["n_messages"] = len(messages)
-    meta["n_turns"] = sum(1 for m in messages if isinstance(m, UserMessage))
+    # 轮数与首条消息都**不算内部提醒**（nag 注入的 user 消息）：
+    # `/resume` 列表上的"N 轮 / 首句"要跟用户记得的对话一致。
+    meta["n_turns"] = user_turns(messages)
     for m in messages:
-        if isinstance(m, UserMessage) and m.content:
+        if isinstance(m, UserMessage) and m.content and not is_todo_reminder(m):
             meta["first_user"] = m.content.strip().splitlines()[0][:60]
             break
 

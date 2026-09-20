@@ -28,7 +28,13 @@ from mini_claude.core.events import (
     ToolCallCompleted,
     ToolCallStarted,
 )
-from mini_claude.core.messages import AssistantMessage, Message, ToolCall, ToolMessage
+from mini_claude.core.messages import (
+    AssistantMessage,
+    Message,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
 from mini_claude.core.protocols import (
     Delta,
     ApprovalHandler,
@@ -46,7 +52,12 @@ from mini_claude.core.protocols import (
     ToolRunner,
 )
 from mini_claude.core.run import Run, RunStatus
-from mini_claude.core.todos import TodoBoard
+from mini_claude.core.todos import (
+    REMIND_AFTER_ROUNDS,
+    TodoBoard,
+    render_reminder,
+    stale_rounds,
+)
 from .budget import BudgetGuard
 from .hooks import HookDispatcher
 from .state import MAX_DENIALS, RunState
@@ -333,6 +344,30 @@ class AgentLoop:
         self._emit(RunCompleted(run_id=run.run_id, status=RunStatus.ABORTED, error=reason))
         await self._hooks.on_run_end(run, RunStatus.ABORTED)
 
+    def _maybe_remind_todos(self, session: SessionView, send_messages: list[Message]) -> None:
+        """待办长时间没更新 → 模型调用前追加一条内部提醒（nag）。
+
+        判定不引入任何外部状态：锚点与轮数都从历史里数出来（`stale_rounds`），
+        所以 `/resume`、进程重启、嵌入用法下的行为完全一致 —— 不会出现
+        "重启之后计数器归零，从此不再提醒"这类只有内存状态才有的怪相。
+
+        **必须同时写进 `session.history` 与本次发送的消息**：只发不进历史的话，
+        历史里就没有这个锚点，下一轮会再提醒一次（每轮刷屏）。
+        `assemble` 在没有注入项时会把历史原样返回，所以这里要判同一份对象，
+        否则提醒会在发送列表里出现两次。
+        """
+        board = self._todo_board
+        if board is None or board.is_empty():
+            return
+        history = session.history
+        stale = stale_rounds(history)
+        if stale < REMIND_AFTER_ROUNDS:
+            return
+        text = render_reminder(board.todos, stale_rounds=stale)
+        session.add_user(text)
+        if send_messages is not history:
+            send_messages.append(UserMessage(content=text))
+
     async def _agentic_loop(
         self,
         session: SessionView,
@@ -354,6 +389,10 @@ class AgentLoop:
                 if self._assembler is not None
                 else session.history
             )
+            # 待办提醒（nag）：长时间没更新就补一条（写进历史 + 本次发送）。
+            # 必须在 usage 测量点**之前** —— 提醒属于"这次模型看到的内容"，
+            # 基线要把它算进去，否则下一轮的增量估算会漏掉它。
+            self._maybe_remind_todos(session, send_messages)
             # usage 测量点：压缩（可能刚裁短历史）之后的长度。
             # 这次模型返回的 prompt_tokens 对应的就是此刻的历史。
             usage_mark = getattr(session, "append_count", None)

@@ -14,6 +14,8 @@ from __future__ import annotations
 import os
 import platform
 
+from mini_claude.core.todos import TODO_TOOL_NAME
+
 # ── 静态模块 ────────────────────────────────────────────────────
 
 _INTRO = """\
@@ -70,6 +72,18 @@ _OUTPUT = """\
 - Remember: if a tool call is denied, do not re-attempt the exact same call.
 """
 
+#: 规划引导 —— **只在 `todo_write` 启用时出现**（见 `planning_sections`）。
+#: 提示词里写"用 todo_write 记进度"而清单里没有这个工具，模型会去调一个不存在的工具：
+#: 白花一次调用，还要被"not enabled"拒掉。引导与能力必须同源。
+_PLANNING_TODOS = """\
+# Planning with Todos
+- For multi-step tasks (3+ steps), call todo_write first to record the plan, then work
+  through it one item at a time — keep exactly one item in_progress.
+- Mark an item completed as soon as it is done; do not batch updates to the end.
+- Keep the list short and imperative ("Run tests" / activeForm "Running tests").
+- When everything is done, call todo_write with an empty list to clear the list.
+"""
+
 _STATIC_SECTIONS = [_INTRO, _SYSTEM_RULES, _DOING_TASKS, _ACTIONS, _USING_TOOLS, _TONE, _OUTPUT]
 
 
@@ -101,6 +115,18 @@ def build_system_prompt(
     if extra_sections:
         parts.extend(extra_sections)
     return "\n\n".join(parts)
+
+
+def planning_sections(tool_names) -> list[str]:
+    """按**启用清单**挑出与能力相关的提示词模块（没有那个工具就不提它）。
+
+    传 list / frozenset 都行；返回的模块直接喂给 `extra_sections`。
+    """
+    names = set(tool_names or ())
+    sections: list[str] = []
+    if TODO_TOOL_NAME in names:
+        sections.append(_PLANNING_TODOS)
+    return sections
 
 
 # ── Plan 模式指令（动态拼路径，PlanState 调用）────────────────

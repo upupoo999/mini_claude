@@ -18,6 +18,7 @@ from typing import Any
 
 from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths, ensure_dir
 from mini_claude.core.messages import Message
+from mini_claude.core.todos import is_todo_reminder
 from mini_claude.core.serialization import message_from_dict, message_to_dict
 
 
@@ -114,10 +115,20 @@ def _split_for_meta(messages: list[Message]):
     return split_turns(messages)
 
 
+def _is_user_text(m: Message) -> bool:
+    """能不能当作"用户说的话"（预览用）。内部提醒不算 —— 它不是用户输入的。"""
+    return (
+        isinstance(m, Message)
+        and m.role == "user"
+        and bool(m.content)
+        and not is_todo_reminder(m)
+    )
+
+
 def _first_text(turns: list[list[Message]]) -> str:
     for t in turns:
         for m in t:
-            if isinstance(m, Message) and m.role == "user" and m.content:
+            if _is_user_text(m):
                 return m.content[:60]
     return ""
 
@@ -125,6 +136,6 @@ def _first_text(turns: list[list[Message]]) -> str:
 def _last_text(turns: list[list[Message]]) -> str:
     for t in reversed(turns):
         for m in t:
-            if isinstance(m, Message) and m.role == "user" and m.content:
+            if _is_user_text(m):
                 return m.content[:60]
     return ""

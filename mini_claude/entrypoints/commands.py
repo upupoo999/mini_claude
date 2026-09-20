@@ -21,6 +21,7 @@ from rich.table import Table
 from rich.text import Text
 
 from mini_claude.core.messages import SystemMessage, UserMessage
+from mini_claude.core.todos import user_turns
 from mini_claude.core.todos import last_todos_in, render_panel, summarize
 from mini_claude.session.manager import SessionManager
 from mini_claude.session.store import list_sessions, load_session_data
@@ -328,7 +329,7 @@ def cmd_resume(line: str, system_prompt: str):
     new_session.restore(data.messages)
     if new_session.history and isinstance(new_session.history[0], SystemMessage):
         new_session.history[0] = SystemMessage(content=system_prompt)
-    turns = sum(1 for m in data.messages if isinstance(m, UserMessage))
+    turns = user_turns(data.messages)
     _console.print(f"[green]✓ 已进入会话 {sid} ({turns} 轮)[/green]")
     return (sid, new_session)
 

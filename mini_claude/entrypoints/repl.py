@@ -17,6 +17,7 @@ from pathlib import Path
 
 from mini_claude.core.errors import ModelCallError
 from mini_claude.core.messages import SystemMessage, UserMessage
+from mini_claude.core.todos import user_turns
 from mini_claude.config.run import RunConfig
 from mini_claude.transport.approval import terminal_interrupt
 from mini_claude.core.todos import last_todos_in
@@ -125,7 +126,7 @@ async def run_repl(
             if session.history and isinstance(session.history[0], SystemMessage):
                 session.history[0] = SystemMessage(content=system_prompt)
             sync_todo_board(loop, session)
-            turns = sum(1 for m in data.messages if isinstance(m, UserMessage))
+            turns = user_turns(data.messages)
             _console.print(f"[dim]Resumed session '{session_id}' ({turns} 轮)[/dim]")
         elif data is not None:
             _console.print(

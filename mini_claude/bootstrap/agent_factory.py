@@ -16,6 +16,7 @@ from mini_claude.context.claude_md import ClaudeMdSource
 from mini_claude.context.memory import MemorySource, append_memory
 from mini_claude.context.state import CompressionState
 from mini_claude.context.summarizer import LLMSummarizer
+from mini_claude.context.todo_inject import TodoSnapshotInjector
 from mini_claude.core.protocols import ApprovalHandler, Delta, ModelProvider
 from mini_claude.core.todos import TodoBoard
 from mini_claude.models.openai import OpenAIModelProvider
@@ -116,6 +117,11 @@ def create_agent(
         registry, bash_env, memory_writer=append_memory, todo_board=todo_board
     )
     skill_library = SkillLibrary(skills_dirs)
+
+    # 压缩后重注入（W6-T6）：待办快照。板子为空时观察者什么都不补 ——
+    # 所以没启用 todo_write 的装配多注册这一个也不产生任何注入。
+    observers = list(compress_observers or ())
+    observers.append(TodoSnapshotInjector(todo_board))
     registry.register(make_read_skill_tool(skill_library))  # Skill：内容按需
 
     checkpoints = CheckpointManager(
@@ -160,7 +166,7 @@ def create_agent(
         run_config=run_config,
         event_sink=event_sink,
         assembler=_build_assembler(
-            run_config, model_provider, skill_library, compress_observers, registry
+            run_config, model_provider, skill_library, observers, registry
         ),
         # 会话级压缩状态：每会话一份（loop 在会话空闲时按需创建）
         state_factory=CompressionState,

@@ -16,7 +16,11 @@ from rich.console import Console
 from mini_claude.bootstrap.agent_factory import attach_mcp_tools, create_agent
 from mini_claude.execution import BwrapExecEnv
 from mini_claude.bootstrap.settings import load_permission_rules
-from mini_claude.bootstrap.system_prompt import DEFAULT_SYSTEM_PROMPT, plan_mode_section
+from mini_claude.bootstrap.system_prompt import (
+    build_system_prompt,
+    planning_sections,
+    plan_mode_section,
+)
 from mini_claude.entrypoints.plan import generate_plan_path
 from mini_claude.observability.recorder import JsonlRecorder
 from mini_claude.observability.stats import StatsHook, StatsLedger
@@ -185,7 +189,12 @@ def build_config(
     缺省值链条：CLI 开关 > `[agent]` > 程序默认。
     """
     plan_path = None
-    system_prompt = app.agent.system_prompt or DEFAULT_SYSTEM_PROMPT
+    # 工具清单先算：提示词里的引导段要跟着它走（有 todo_write 才提待办）。
+    tools = list(app.agent.tools or DEFAULT_TOOLS)
+    # `[agent] system_prompt` 配置了就用配置的（用户接管提示词，我们不再拼接）。
+    system_prompt = app.agent.system_prompt or build_system_prompt(
+        extra_sections=planning_sections(tools)
+    )
     if args.plan:
         plan_path = generate_plan_path()
         system_prompt = system_prompt + plan_mode_section(plan_path)
@@ -193,7 +202,7 @@ def build_config(
         AgentConfig(
             model=app.model,
             system_prompt=system_prompt,
-            tools=list(app.agent.tools or DEFAULT_TOOLS),
+            tools=tools,
             permission_mode=resolve_permission_mode(args, app),
         ),
         plan_path,

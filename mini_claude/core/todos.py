@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-from .messages import Message, ToolMessage
+from .messages import Message, ToolMessage, UserMessage
 
 #: 工具名。tools / runtime / 渲染三边都靠它对齐，所以定义在这里而不是各处硬编码。
 TODO_TOOL_NAME = "todo_write"
@@ -26,6 +26,17 @@ MAX_TODOS = 20
 STATUSES = ("pending", "in_progress", "completed")
 #: 状态 → 渲染标记（面板 / 快照 / 工具行共用同一套）
 STATUS_MARKS = {"completed": "[x]", "in_progress": "[>]", "pending": "[ ]"}
+
+#: nag 的默认阈值：锚点之后累计多少个用户轮还没碰待办就提醒一次。
+#: 3 是"够宽容"与"还来得及"的折中 —— 2 轮太吵（正常一次探索就可能占 2 轮），
+#: 5 轮之后模型往往已经把待办忘干净了。
+REMIND_AFTER_ROUNDS = 3
+
+#: 内部提醒（nag / 压缩后重注入）的标记前缀。三个用途：
+#: ① `stale_rounds` 把带标记的消息当锚点；② 统计/渲染层据此把它和用户真实输入区分开
+#: （提醒不该出现在"轮数"或会话列表里）；③ 测试据此断言"注入的是提醒"。
+#: 形状刻意选成不像自然语言 —— 撞车的结果是"用户的一句话被当成提醒过滤掉"，代价不可接受。
+REMINDER_MARK = "<todo-reminder>"
 
 
 class TodoFormatError(ValueError):
@@ -112,6 +123,81 @@ def render_panel(todos, *, max_lines: int | None = 6) -> list[str]:
         return lines
     keep = max(0, max_lines - 1)
     return lines[:keep] + [f"... (+{len(lines) - keep} more)"]
+
+
+def render_snapshot(todos) -> str:
+    """快照：只含待办行，**不截断**。
+
+    与 `render_panel` 的差别在受众：面板给人看，超长可以省（"... (+N more)"）；
+    快照给模型看，省一行它就以为"待办变少了" —— 而纠正这个正是提醒的目的。
+    """
+    return "\n".join(t.line() for t in todos)
+
+
+def render_reminder(todos, *, stale_rounds: int) -> str:
+    """nag 提醒正文（user 角色，带内部标记）。
+
+    文案里带上"几轮没动了"：具体比抽象更能推动模型行动（"3 轮没更新"比"记得更新"有用）。
+    也明确给出两个出口（更新进度 / 全部完成就传空列表），避免模型为了止住提醒而瞎写状态。
+    """
+    return (
+        f"{REMINDER_MARK}\n"
+        f"Your todo list has not been updated for {stale_rounds} turns.\n"
+        f"Current todos:\n{render_snapshot(todos)}\n"
+        "Call todo_write to mark progress (at most one item in_progress), "
+        "or pass an empty list if everything is done."
+    )
+
+
+def is_todo_reminder(message) -> bool:
+    """这条消息是不是我们注入的内部提醒（而不是用户说的话）。"""
+    return (
+        isinstance(message, UserMessage)
+        and message.content.startswith(REMINDER_MARK)
+    )
+
+
+def user_turns(messages) -> int:
+    """用户可见的轮数。
+
+    提醒是我们注入的 user 消息，算进去会让 `/resume` 的"N 轮"和对历史的观察对不上
+    （用户会数出多出来的那些轮）。凡是要显示/统计"用户说了几轮"的地方都走这里。
+    """
+    return sum(
+        1 for m in messages if isinstance(m, UserMessage) and not is_todo_reminder(m)
+    )
+
+
+def stale_rounds(history, *, limit: int = REMIND_AFTER_ROUNDS) -> int:
+    """距最近一次"待办被提及"过了几轮用户消息（数到 limit 就停）。
+
+    锚点取**最近**的一个：模型的 `todo_write` 结果，或我们注入的提醒本身。
+    两个都要认 —— 提醒会进历史，不认它的话下一轮又数到阈值，变成每轮都刷一条。
+    锚点之前的轮次不算：模型刚写过待办的时候不该提醒它。
+    """
+    call_names: dict[str, str] = {}
+    anchor = -1
+    for i, msg in enumerate(history):
+        calls = getattr(msg, "tool_calls", None)
+        if calls:
+            for tc in calls:
+                call_names[tc.id] = tc.name
+            continue
+        if is_todo_reminder(msg):
+            anchor = i
+            continue
+        if (
+            isinstance(msg, ToolMessage)
+            and call_names.get(msg.tool_call_id) == TODO_TOOL_NAME
+        ):
+            anchor = i
+    n = 0
+    for msg in history[anchor + 1:]:
+        if isinstance(msg, UserMessage):
+            n += 1
+            if n >= limit:
+                break
+    return n
 
 
 class TodoBoard:
