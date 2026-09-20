@@ -251,7 +251,6 @@ async def run_repl(
         # 之前的写法依赖 loop 的 session_factory，会话拿不到 session_id。
         if session is None:
             session = SessionManager(system_prompt, session_id=session_id)
-        prev_history = list(session.history) if session is not None else None
         task = asyncio.create_task(loop.run(
             run, line, plan.current_prompt, session=session,
             # 每轮沿用启动时解析好的配置（[agent] / [context]）；CLI 开关不作用于 REPL
@@ -264,12 +263,12 @@ async def run_repl(
                 watcher.start()
             await task
         except asyncio.CancelledError:
-            # ESC / Ctrl+C：中断当前响应，回退到输入前状态，回到提示符（不退出）
-            _console.print("\n[dim]⏹ 已中断（回退到输入前状态）[/dim]")
-            if session is not None and prev_history is not None:
-                session.replace(prev_history)
-                session.meta.pop("last_usage", None)
-            continue
+            # ESC / Ctrl+C：中断当前响应，回到提示符（不退出，也**不回滚**）。
+            # 方案 B（W6-T9）：已经读到的文件、已经说出口的半截话都留着 ——
+            # 整轮盖掉的话，用户按 ESC 丢的不只是没说完的话，还有模型刚读进来的素材，
+            # 下一轮它只能重读（白烧 token 和时间）。loop 收尾时已补齐 tool 配对 + 半截文本。
+            # 这里**不 continue**：走到下面的落盘，否则"留下的历史"一重启就没了。
+            _console.print("\n[dim]⏹ 已中断（本轮已保留，可直接接着说下一步）[/dim]")
         except RunAborted as e:
             # 保护性中止（轮数/ token 预算、运行级超时）：不是错误，回提示符。
             # 历史已由 loop._repair_history 补齐配对 → 下面照常落盘，下一轮可接着聊。

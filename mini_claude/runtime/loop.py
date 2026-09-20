@@ -116,6 +116,9 @@ class AgentLoop:
         self._todo_board = todo_board
         self._todos_revision = todo_board.revision if todo_board is not None else 0
         self.session: SessionView | None = None  # 最近一次运行的会话（测试/观察用）
+        #: 本轮**已经吐给 UI、但还没进历史**的流式文本（W6-T9 的中断保留）。
+        #: 每次模型调用前清空、成功后清空 —— 只有"被取消在流式途中"时它才有内容。
+        self._partial: list[str] = []
         # 重试计数（进程内累计，`/stats` 读它）。
         # 为什么不放 RunState：它每次 run 内部创建、run 结束即丢，/stats 够不着。
         self.retry_count = 0
@@ -171,6 +174,34 @@ class AgentLoop:
             return
         self._todos_revision = board.revision
         self._emit(TodosUpdated(run_id=run.run_id, todos=board.todos))
+
+    def _on_delta(self, delta: Delta) -> None:
+        """流式增量旁路：转发给 UI，同时攒一份"这一轮吐到哪儿了"。
+
+        为什么 loop 要自己攒：取消发生在 `await stream(...)` 里面，那时还没有
+        `ModelResponse`，而屏幕上已经出现过半截文本 —— 不记住它，收尾时就没法把它
+        补进历史，用户会看到"屏幕上说过、模型不记得"（W6-T9 需求 §5.4）。
+        """
+        if delta.text:
+            self._partial.append(delta.text)
+        if self._delta_sink is not None:
+            self._delta_sink(delta)
+
+    def _commit_partial(self, session: SessionView) -> None:
+        """把"流到一半就断了"的文本补进历史（W6-T9）。
+
+        调用时机：**只在中止收尾**（`_finish_aborted` —— 取消 / 超时 / 预算中止三条路），
+        且必须在 `_repair_history` 之后 —— 顺序是 `assistant(tool_calls)` → 补齐的 `tool`
+        结果 → 半截文本，历史读起来才是这条时间线本来的样子（先决定做什么、再做、再说话）。
+
+        失败路径（模型报错）不走这里：那次请求可能被用户整句重发，
+        而"半截文本 + 错误提示"会让下一轮模型接着半句话往下说。
+        """
+        text = "".join(self._partial).strip()
+        self._partial = []
+        if not text:
+            return        # 没有流过文本（取消在模型调用早期 / 工具阶段）→ 历史不动
+        session.add_assistant(content=text)
 
     def _bind_retry_reporter(self, run_id: str) -> None:
         """把「重试上报」接到本次 run 上（模型没包重试装饰器时静默跳过）。
@@ -360,6 +391,8 @@ class AgentLoop:
         - 进程组回收由 execution 层完成（W3-T3），此处只做会话/事件层收尾
         """
         self._repair_history(session, f"aborted: {reason}")
+        # 已经吐给用户的那半截话也要留住（顺序在补配对之后，见 `_commit_partial`）
+        self._commit_partial(session)
         state.mark_aborted()
         self._emit(RunCompleted(run_id=run.run_id, status=RunStatus.ABORTED, error=reason))
         await self._hooks.on_run_end(run, RunStatus.ABORTED)
@@ -419,10 +452,14 @@ class AgentLoop:
             await self._hooks.before_model_call(send_messages, tools)
             self._emit(ModelCallStarted(run_id=run.run_id))
             # L2 真流式：有 delta_sink 走 stream（增量旁路给 UI），否则一次性 complete
+            self._partial = []
             if self._delta_sink is not None:
-                resp = await self._model.stream(send_messages, tools, on_delta=self._delta_sink)
+                resp = await self._model.stream(send_messages, tools, on_delta=self._on_delta)
             else:
                 resp = await self._model.complete(send_messages, tools)
+            # 调用已返回 → 这些文本马上会作为**完整** assistant 消息进历史，
+            # 攒的这份就不再是"半截"了（留着会让中断路径重复补一条）
+            self._partial = []
             await self._hooks.after_model_call(session.history, resp)
 
             prompt_tokens = resp.usage.prompt_tokens if resp.usage else 0
