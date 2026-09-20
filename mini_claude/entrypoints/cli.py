@@ -27,7 +27,7 @@ from mini_claude.observability.recorder import JsonlRecorder
 from mini_claude.observability.stats import StatsHook, StatsLedger
 from mini_claude.observability.tracing import render_trajectory_from_file
 from mini_claude.session.store import list_sessions
-from mini_claude.runtime.hooks import ProtectDotenvHook
+from mini_claude.runtime.hooks import ProtectDotenvHook, RunSummaryHook
 from mini_claude.config.agent import AgentConfig
 from mini_claude.config.loader import ConfigError, load_app_config, migration_hint
 from mini_claude.config.migrate import migrate_legacy_root
@@ -373,7 +373,16 @@ def run_cli() -> None:
             Console().print("[yellow]bwrap 未安装，回退本地执行（sudo apt install bubblewrap）[/yellow]")
 
     stats_ledger = StatsLedger()  # 每次启动新 ledger → 重启刷新 token 统计
-    hooks = [ProtectDotenvHook(), StatsHook(stats_ledger, model=config.model.name)]
+    hooks = [
+        ProtectDotenvHook(),
+        StatsHook(stats_ledger, model=config.model.name),
+        # 收尾汇总行（W6-T10）：hook 不 import UI，输出走注入的 notify；
+        # 走 screen 的 console 是为了和 `■ completed` 落在同一条通道上（顺序不会被 Live 打乱）。
+        RunSummaryHook(
+            stats_ledger,
+            notify=lambda line: screen.print(f"[dim]  {line}[/dim]"),
+        ),
+    ]
     # --record：事件同时喂 Presenter + JsonlRecorder（benchmark/eval 用，默认关）
     event_sink = presenter
     if args.record:

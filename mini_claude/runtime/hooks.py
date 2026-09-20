@@ -17,6 +17,17 @@ Matcher 匹配规则（照抄官方）：
 权限语义（与官方一致）：
 - 多个匹配的 hook 全部执行；任一返回 deny → 硬拦截（最严格生效）
 - hook 返回 allow 不跳过权限策略；策略在「改写后的参数」上继续评估
+
+异常语义（W6-T10）：
+- **hook 抛异常不中断 Run**。某个 hook 炸了只 warning + 跳过它，其余 hook 照常执行，
+  当前步骤照原样继续。扩展点的 bug 不该毁掉用户的任务（之前会一路冒到
+  `loop.run()` 的 `except Exception`，整轮变 FAILED）。
+- before_tool_call 里抛异常的 hook 既不算 allow 也不算 deny —— 它等于不存在。
+
+内置 hook：
+- `ProtectDotenvHook`（before_tool_call）：软保护，禁止写 .env 系列文件
+- `RunSummaryHook`（after_tool_call + on_run_end）：Run 结束的一行汇总
+更细的语义/时机/参数见 docs/modules.md 的「Hooks 控制点」表。
 """
 from __future__ import annotations
 
@@ -24,7 +35,7 @@ import logging
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from mini_claude.core.messages import Message
 from mini_claude.core.protocols import (
@@ -57,6 +68,14 @@ def _hook_method(hook: object, name: str):
     """取 hook 上的某个控制点方法；不存在（或不可调用）→ None（视为空实现）。"""
     fn = getattr(hook, name, None)
     return fn if callable(fn) else None
+
+
+def _hook_failed(hook: object, name: str, exc: BaseException) -> None:
+    """某个 hook 在控制点里抛异常 → warning + 跳过它，不中断 Run（W6-T10）。"""
+    logger.warning(
+        "hook %s.%s 抛异常，已跳过（不中断 Run）：%s",
+        type(hook).__name__, name, exc, exc_info=True,
+    )
 
 
 def _warn_if_not_hook(hook: object) -> None:
@@ -115,6 +134,106 @@ class ProtectDotenvHook(BaseHook):
         return None
 
 
+# 「写操作」判定：文件写入类工具。为什么不用 capabilities —— read_only=False 同时命中
+# run_shell（非文件写入）和 write_file/edit_file（文件写入），能力元数据区分不了这两类。
+_WRITE_TOOLS = ("write_file", "edit_file")
+
+
+class RunSummaryHook(BaseHook):
+    """内置：Run 结束时给一行汇总（工具次数 / 写操作 / 失败 / token / 用时）。
+
+    为什么是两个控制点配成一对：hook 里唯一能拿到的"本轮工具计数"只能由
+    `after_tool_call` 自己攒（事件流对它不可见、loop 也不告诉它）；`on_run_end`
+    负责出口与清零。单靠任何一个都拼不出这行 —— 这不是为凑数而拆的。
+
+    - 输出走注入的 `notify` 回调（cli 里绑到 console）：hooks 不 import UI
+    - token 数：`ledger` 是"任何有 `load()` 的记账对象"（`StatsLedger`），取的是
+      上次 `on_run_end` 之后新增的行 —— 这样得到的是**本轮**用量，不是会话累计
+    - 只在有用的时候说话：本轮没有任何工具调用就不打印（纯聊天轮不该多一行噪音）
+    """
+
+    def __init__(self, ledger: Any = None, *, notify: Callable[[str], None]):
+        self._ledger = ledger
+        self._notify = notify
+        self._calls = 0
+        self._failures = 0
+        self._written: set[str] = set()
+        self._consumed_rows = 0   # 已经被上一行汇总"结账"掉的记账行数
+
+    async def after_tool_call(
+        self, tool: Tool, args: dict[str, Any], result: ToolResult, ctx: ToolContext
+    ) -> None:
+        self._calls += 1
+        if not result.ok:
+            self._failures += 1
+            return
+        if tool.name in _WRITE_TOOLS:
+            # 按文件去重：同一个文件改三次是"改 1 个文件"（口径与 `■ completed` 那行的观感一致）
+            path = args.get("file_path") or args.get("path")
+            self._written.add(str(path) if path else f"{tool.name}#{self._calls}")
+
+    async def on_run_end(self, run: Run, status: RunStatus) -> None:
+        calls, failures, written = self._calls, self._failures, len(self._written)
+        self._calls = self._failures = 0
+        self._written = set()
+        tokens = self._take_tokens()
+        if calls == 0:
+            return
+        line = self._format(calls, written, failures, tokens, _elapsed(run))
+        try:
+            self._notify(line)
+        except Exception as e:                      # notify 是外部注入的，同样不能炸掉 Run
+            logger.warning("RunSummaryHook.notify 失败：%s", e)
+
+    # ── 内部 ───────────────────────────────────────────────
+
+    def _take_tokens(self) -> int:
+        """上次 on_run_end 之后新增的记账行 → total_tokens 之和。记账不可用则 0。"""
+        if self._ledger is None:
+            return 0
+        try:
+            rows = self._ledger.load()
+        except Exception as e:
+            logger.warning("RunSummaryHook 读记账失败，本轮 token 数略过：%s", e)
+            return 0
+        fresh = rows[self._consumed_rows:]
+        self._consumed_rows = len(rows)
+        return sum(r.get("total_tokens", 0) for r in fresh)
+
+    @staticmethod
+    def _format(calls: int, files: int, failures: int, tokens: int, seconds: float) -> str:
+        line = f"{calls} 次工具调用"
+        details = []
+        if files:
+            details.append(f"改 {files} 个文件")
+        if failures:
+            details.append(f"{failures} 次失败")
+        if details:
+            line += "（" + " / ".join(details) + "）"
+        if tokens > 0:
+            line += f" · {_fmt_tokens(tokens)} tok"
+        if seconds >= 0.05:
+            line += f" · {_fmt_duration(seconds)}"
+        return line
+
+
+def _elapsed(run: Run) -> float:
+    if run.started_at is None or run.finished_at is None:
+        return 0.0
+    return max(0.0, run.finished_at - run.started_at)
+
+
+def _fmt_tokens(n: int) -> str:
+    return f"{n / 1000:.1f}k" if n >= 1000 else str(n)
+
+
+def _fmt_duration(seconds: float) -> str:
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    return f"{s // 60}m{s % 60:02d}s"
+
+
 @dataclass
 class HookMatcher:
     """把一个 hook 与一个 matcher 绑定。matcher=None 匹配所有。"""
@@ -160,7 +279,11 @@ class HookDispatcher:
             fn = _hook_method(m.hook, "on_user_prompt")
             if fn is None:
                 continue
-            extra = await fn(task)
+            try:
+                extra = await fn(task)
+            except Exception as e:
+                _hook_failed(m.hook, "on_user_prompt", e)
+                continue
             if extra:
                 extras.append(extra)
         return "\n\n".join(extras) if extras else None
@@ -168,20 +291,32 @@ class HookDispatcher:
     async def before_model_call(self, messages, tools) -> None:
         for m in self._hooks:
             fn = _hook_method(m.hook, "before_model_call")
-            if fn is not None:
+            if fn is None:
+                continue
+            try:
                 await fn(messages, tools)
+            except Exception as e:
+                _hook_failed(m.hook, "before_model_call", e)
 
     async def after_model_call(self, messages, response) -> None:
         for m in self._hooks:
             fn = _hook_method(m.hook, "after_model_call")
-            if fn is not None:
+            if fn is None:
+                continue
+            try:
                 await fn(messages, response)
+            except Exception as e:
+                _hook_failed(m.hook, "after_model_call", e)
 
     async def on_run_end(self, run: Run, status: RunStatus) -> None:
         for m in self._hooks:
             fn = _hook_method(m.hook, "on_run_end")
-            if fn is not None:
+            if fn is None:
+                continue
+            try:
                 await fn(run, status)
+            except Exception as e:
+                _hook_failed(m.hook, "on_run_end", e)
 
     # ── 工具级：matcher 过滤 + 决策聚合 ─────────────────────
 
@@ -197,7 +332,12 @@ class HookDispatcher:
             fn = _hook_method(m.hook, "before_tool_call")
             if fn is None:
                 continue
-            d = await fn(tool, current, ctx)
+            try:
+                d = await fn(tool, current, ctx)
+            except Exception as e:
+                # 抛异常的 hook 既不算 allow 也不算 deny —— 等于它不存在
+                _hook_failed(m.hook, "before_tool_call", e)
+                continue
             if d is None:
                 continue
             if d.action == "deny":
@@ -216,5 +356,9 @@ class HookDispatcher:
             if not _matches(m.matcher, tool.name):
                 continue
             fn = _hook_method(m.hook, "after_tool_call")
-            if fn is not None:
+            if fn is None:
+                continue
+            try:
                 await fn(tool, args, result, ctx)
+            except Exception as e:
+                _hook_failed(m.hook, "after_tool_call", e)
