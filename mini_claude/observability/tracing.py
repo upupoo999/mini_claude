@@ -39,6 +39,18 @@ def render_trajectory(events: list[dict[str, Any]]) -> str:
             todos = e.get("todos") or []
             done = sum(1 for x in todos if isinstance(x, dict) and x.get("status") == "completed")
             lines.append(f"  [☑] todos: {done}/{len(todos)} completed")
+        elif t == "ContextCompressStarted":
+            ratio = e.get("ratio")
+            at = f" @{ratio:.0%}" if isinstance(ratio, (int, float)) else ""
+            lines.append(f"  [⧉] compressing context ({e.get('kind')}{at})")
+        elif t == "ContextCompressed":
+            summary = " +summary" if e.get("summary_used") else ""
+            lines.append(
+                f"  [⧉] compacted ({e.get('kind')}): "
+                f"-{e.get('removed_tool_rounds', 0)} tool rounds / "
+                f"{e.get('removed_messages', 0)} msgs "
+                f"(~{e.get('freed_tokens', 0)} tok){summary}"
+            )
         elif t == "RunCompleted":
             lines.append(f"[run] {rid} {e.get('status')}" + (f" ({e.get('error')})" if e.get("error") else ""))
     return "\n".join(lines)

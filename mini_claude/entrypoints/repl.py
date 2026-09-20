@@ -85,6 +85,21 @@ class _InterruptWatcher:
         terminal_interrupt.unwatch()
 
 
+def sync_archive_namespace(loop, session) -> None:
+    """换会话（`--resume` / `/resume`）后，把 assembler 的归档命名空间对齐到新会话。
+
+    `loop.run` 每轮也会对齐一次，但 `/history` / `/restore` / `/compact` 三个命令
+    是在**没有 Run 的时候**读写归档的：`/resume` 之后立刻敲 `/history`，看到的是
+    上一个会话的档；敲 `/compact`，新会话的快照会写进别人的目录（W4-T1 那类串档）。
+    与 `sync_todo_board` 同一个位置、同一个理由：换会话 → 把会话视图对齐一遍。
+    """
+    asm = getattr(loop, "_assembler", None)
+    set_namespace = getattr(asm, "set_namespace", None)
+    sid = getattr(session, "session_id", "")
+    if set_namespace is not None and sid:
+        set_namespace(sid)
+
+
 async def run_repl(
     loop,
     system_prompt: str,
@@ -131,6 +146,7 @@ async def run_repl(
             if session.history and isinstance(session.history[0], SystemMessage):
                 session.history[0] = SystemMessage(content=system_prompt)
             sync_todo_board(loop, session)
+            sync_archive_namespace(loop, session)
             turns = user_turns(data.messages)
             _console.print(f"[dim]Resumed session '{session_id}' ({turns} 轮)[/dim]")
         elif data is not None:
@@ -212,6 +228,7 @@ async def run_repl(
             if picked is not None:
                 session_id, session = picked
                 sync_todo_board(loop, session)
+                sync_archive_namespace(loop, session)
             continue
 
         # ── 其他 / 命令（help/mcp/skill/stats/undo/compact/history/restore/verbose）──

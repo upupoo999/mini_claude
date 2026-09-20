@@ -18,6 +18,8 @@ from typing import Callable, Literal
 
 from mini_claude.config.run import RunConfig
 from mini_claude.core.events import (
+    ContextCompressed,
+    ContextCompressStarted,
     Event,
     ModelCallCompleted,
     ModelCallRetried,
@@ -96,6 +98,14 @@ class AgentLoop:
         self._run_config = run_config
         self._hooks = hooks or HookDispatcher()
         self._assembler = assembler
+        # 压缩上报（W6-T8）：把 context 的上报端口接到事件流上，UI 与轨迹就都能看见压缩。
+        # 绑在构造期而不是每次 run —— 空闲期也可能压缩（REPL 的 `/compact` 不属于任何 Run）。
+        # 装配给的 assembler 不是 ContextAssembler（自定义 ContextProvider）时静默跳过。
+        self._compress_reporter: _CompressEventAdapter | None = None
+        _set_reporter = getattr(assembler, "set_reporter", None)
+        if _set_reporter is not None:
+            self._compress_reporter = _CompressEventAdapter(self._emit)
+            _set_reporter(self._compress_reporter)
         # 会话级状态工厂（本环节是 CompressionState）。runtime 不 import context，
         # 只把它当不透明对象使用 —— 具体类型由 bootstrap 注入（W4-T4）。
         self._state_factory = state_factory
@@ -213,6 +223,8 @@ class AgentLoop:
         session_id = getattr(session, "session_id", "")
         if set_namespace is not None and session_id:
             set_namespace(session_id)
+        if self._compress_reporter is not None:
+            self._compress_reporter.run_id = run.run_id
         # 会话级压缩状态：一个会话一份，挂在 session 上（不是 loop / assembler）。
         # /resume 换会话、新会话各拿各的，进程内计数不会串（W4-T4）。
         self._bind_session_state(session)
@@ -263,6 +275,14 @@ class AgentLoop:
         return final
 
     # ── 会话级压缩状态（W4-T4）──────────────────────────────
+
+    def ensure_session_state(self, session: SessionView) -> None:
+        """确保会话有压缩状态（不在 Run 里的入口也要用：REPL 的手动 `/compact`）。
+
+        没有它，`/compact` 会退到 assembler 的"默认状态"上 —— 那是个进程级单例，
+        计的是别的会话的账（W4-T4 的同一个坑）。
+        """
+        self._bind_session_state(session)
 
     def _bind_session_state(self, session: SessionView) -> None:
         """确保会话有压缩状态；没有就建一个，并从落盘元数据恢复 usage 基线。
@@ -571,6 +591,38 @@ class AgentLoop:
         # 事件顺序 = tool_calls 顺序。
         self._emit_todos_if_changed(run)
         return result
+
+
+#: 还没有 Run 时（`--resume` 后直接敲 `/compact`）压缩事件挂在哪个 id 下。
+#: 不伪造一个 run_id：伪造会让人以为存在一次运行；这个名字与归档命名空间的默认值同源。
+_NO_RUN_ID = "session"
+
+
+class _CompressEventAdapter:
+    """压缩上报端口 → 两个事件（W6-T8）。`CompressReporter` 的唯一实现。
+
+    为什么在 runtime 层：`context` 不认识事件、`transport` 不认识 `ContextAssembler`，
+    这个适配器是两者之间唯一的桥，而它需要知道的"这次运行是谁"只有 loop 有。
+    """
+
+    def __init__(self, emit, run_id: str = _NO_RUN_ID) -> None:
+        self._emit = emit
+        #: 属主的运行 id。每次 `run()` 开始时改写 —— 压缩事件要落在**它发生的那次运行**里，
+        #: 而空闲期的 `/compact`（REPL 没有 Run 在跑）沿用上一次的值，或从未运行时用兜底 id。
+        self.run_id = run_id
+
+    def started(self, kind: str, ratio: float | None) -> None:
+        self._emit(ContextCompressStarted(run_id=self.run_id, kind=kind, ratio=ratio))
+
+    def finished(self, report) -> None:
+        self._emit(ContextCompressed(
+            run_id=self.run_id,
+            kind=report.kind,
+            removed_messages=report.removed_messages,
+            removed_tool_rounds=report.removed_tool_rounds,
+            freed_tokens=report.freed_tokens,
+            summary_used=report.summary_used,
+        ))
 
 
 @dataclass

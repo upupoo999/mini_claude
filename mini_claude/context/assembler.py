@@ -18,7 +18,13 @@ from typing import Any, Awaitable, Callable, Iterable
 
 from mini_claude.config.run import RunConfig
 from mini_claude.core.messages import Message, SystemMessage, UserMessage
-from mini_claude.core.protocols import CompressEvent, CompressObserver, ContextSource
+from mini_claude.core.protocols import (
+    CompressEvent,
+    CompressObserver,
+    CompressReport,
+    CompressReporter,
+    ContextSource,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +37,15 @@ from .turns import split_turns, turn_spans
 
 # 摘要器签名：输入被压缩的轮次（list[list[Message]]），返回摘要文本
 Summarizer = Callable[[list[list[Message]]], Awaitable[str]]
+
+
+def _kind_of(trigger: str) -> str:
+    """归档用的 trigger（trigger / force / manual）→ 上报用的 kind（auto / manual）。
+
+    两套名字的受众不同：归档要区分"哪条路径压的"（排查用），事件只要回答
+    "是用户要求的还是系统自己做的"（UI 文案用）。
+    """
+    return "manual" if trigger == "manual" else "auto"
 
 
 def _group_as_turns(messages: list[Message]) -> list[list[Message]]:
@@ -54,6 +69,7 @@ class ContextAssembler:
         summarizer: Summarizer | None = None,
         namespace: str = "session",
         pinned_tools: Iterable[str] = (),
+        reporter: CompressReporter | None = None,
     ):
         self._config = config or RunConfig()
         # 兼容旧参数：显式 max_window/threshold 覆盖 config
@@ -74,6 +90,9 @@ class ContextAssembler:
         self._active_state: CompressionState | None = None
         # 压缩后观察者（W4-T6）：压缩刚发生时收集要重新注入的上下文
         self._compress_observers: list = []
+        # 压缩过程上报（W6-T8）：让"正在压缩 / 压掉了多少"在 UI 与轨迹里可见。
+        # 默认没有（headless / 旧调用方）→ 静默，不影响压缩本身。
+        self._reporter: CompressReporter | None = reporter
 
     # ── ContextSource 注入 ────────────────────────────────────
 
@@ -83,6 +102,13 @@ class ContextAssembler:
     def add_compress_observer(self, observer: CompressObserver) -> None:
         """注册压缩后挂点（`CompressObserver`）；返回项在下一轮注入一次。"""
         self._compress_observers.append(observer)
+
+    def set_reporter(self, reporter: CompressReporter | None) -> None:
+        """注入压缩上报端口（由 loop 在构造期绑一次；run_id 在它那边随 run 改写）。
+
+        也可以构造期直接传 `reporter=`。没接 = 静默（headless / 旧调用方不受影响）。
+        """
+        self._reporter = reporter
 
     @property
     def archiver(self) -> CompactArchiver:
@@ -117,19 +143,24 @@ class ContextAssembler:
         # 手动是显式意图 → 不看阈值；但**空删同样不归档**（W4b 需求 §5.5）
         keep = keep_recent or self._config.keep_recent_manual
         st = self._resolve_state(state)
+        usage = self._estimator.estimate_messages(history)
         plan = plan_compaction(
             history,
-            usage_tokens=self._estimator.estimate_messages(history),
+            usage_tokens=usage,
             target_tokens=int(self._config.compress_warn_ratio * self._max_window),
             keep_recent_tool_rounds=self._config.keep_recent_tool_rounds,
             keep_recent_turns=keep,
             estimator=self._estimator,
             pinned_tools=self._pinned_tools,
             force_turns=True,          # 手动 = 显式意图：不靠 token 水位
+            # 窗口内那些"只剩骨架"的工具回合也允许丢（W6-T8：手动 = 尽力腾空间）
+            emptied_rounds_only=True,
         )
         if plan.is_empty:
             return history
-        return await self._do_compress(history, st, plan, trigger="manual")
+        return await self._do_compress(
+            history, st, plan, trigger="manual", ratio=self._ratio(usage)
+        )
 
     def reset_state(self) -> None:
         """重置压缩状态（保留给旧调用方；正常情况下由 revision 机制自动处理）。"""
@@ -284,7 +315,9 @@ class ContextAssembler:
             # 空删：不归档、不重置计数、不失效基线（W4b 需求 §5.5）
             return history
         return await self._do_compress(
-            history, st, plan, trigger="force" if force else "trigger"
+            history, st, plan,
+            trigger="force" if force else "trigger",
+            ratio=ratio,
         )
 
     async def _do_compress(
@@ -294,6 +327,7 @@ class ContextAssembler:
         plan: CompactionPlan,
         *,
         trigger: str,
+        ratio: float | None = None,
     ) -> list[Message]:
         """提交一次结构性压缩：归档快照 → 摘要（可选）→ 就地更新 canonical + 记账。
 
@@ -304,6 +338,8 @@ class ContextAssembler:
         **不要把 `history[:] = kept` 或计数重置提到 await 之前。**
 
         只有 `plan` 真的删了东西才会走到这里（空删在 `_maybe_compress` 就返回了）。
+
+        `ratio` 只用于上报（UI 显示"在多少占比时压的"），不参与任何判定。
         """
         seq = self._archiver.latest_seq(self._namespace) + 1
         self._archiver.snapshot(
@@ -324,7 +360,10 @@ class ContextAssembler:
         ] + kept[cut_at:]
 
         # 只对"被丢掉的整轮"做摘要：工具回合是可重读的噪音，摘要它纯属浪费 token
+        summary = ""
         if plan.dropped_turns and self._summarizer is not None:
+            # 上报"开始了"：这是压缩里唯一会等几秒的步骤（需求 §5.5 明确要求有提示）
+            self._report_started(_kind_of(trigger), ratio)
             dropped_messages = [
                 history[i]
                 for start, end in plan.removed_turn_spans
@@ -356,7 +395,62 @@ class ContextAssembler:
         await self._notify_compress(
             st, trigger, dropped_turns=plan.dropped_turns, kept_turns=len(turns)
         )
+        self._report_finished(CompressReport(
+            kind=_kind_of(trigger),
+            removed_messages=len(plan.removed),
+            removed_tool_rounds=plan.dropped_tool_rounds,
+            freed_tokens=plan.freed_tokens,
+            summary_used=bool(summary),
+        ))
         return kept
+
+    # ── 压缩上报（W6-T8）────────────────────────────────────
+
+    def usage_snapshot(self) -> dict:
+        """最近一次判定的上下文占用（`/status` 与 `/compact` 的文案用）。
+
+        口径与压缩判定**同源**（`_judge_tokens` 的结果）：真实 `prompt_tokens` 基线 +
+        增量估算；没有基线时退化为纯估算。`basis` 就是"这次是哪种"——
+        需求要求标明是估算，所以不能只给一个数。
+        """
+        st = self.state
+        window = self._max_window
+        tokens = st.last_judge_tokens
+        ratio = (tokens / window) if window else 0.0
+        return {
+            "tokens": tokens,
+            "window": window,
+            "ratio": ratio,
+            "basis": st.last_judge_basis,            # baseline | estimate
+            # 判定跑过没有：`0` 既可能是"真的空"也可能是"还没判过"，
+            # 展示方要能区分（否则 `/status` 会在还没跑过一轮时报"占用 0"）
+            "judged": tokens > 0,
+            "level": self._config.compression_level(ratio),
+            "warn_ratio": self._config.compress_warn_ratio,
+            "threshold": self._threshold,
+            "force_threshold": self._config.compress_force_threshold,
+            # 命令层解释"手动为什么没压"要知道保底量：没删东西不是坏了，是这些都受保护
+            "keep_recent_manual": self._config.keep_recent_manual,
+            "keep_recent_tool_rounds": self._config.keep_recent_tool_rounds,
+        }
+
+    def _ratio(self, tokens: int) -> float | None:
+        return (tokens / self._max_window) if self._max_window else None
+
+    def _report_started(self, kind: str, ratio: float | None) -> None:
+        self._report("started", kind, ratio)
+
+    def _report_finished(self, report: CompressReport) -> None:
+        self._report("finished", report)
+
+    def _report(self, method: str, *args) -> None:
+        """调上报端口；没接或抛错都只告警（压缩已经发生，观测的 bug 不该把它毁掉）。"""
+        if self._reporter is None:
+            return
+        try:
+            getattr(self._reporter, method)(*args)
+        except Exception as e:      # noqa: BLE001 —— 与 CompressObserver 同款策略
+            logger.warning("compress reporter %s failed: %s", method, e)
 
     async def _notify_compress(
         self, st: CompressionState, trigger: str, *, dropped_turns: int, kept_turns: int

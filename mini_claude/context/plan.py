@@ -17,10 +17,11 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
-from mini_claude.core.messages import Message, SystemMessage
+from mini_claude.core.messages import Message, SystemMessage, ToolMessage
 
+from .compressor import KNOWN_PLACEHOLDERS
 from .token_estimator import TokenEstimator
-from .turns import tool_round_spans, turn_spans
+from .turns import ToolRoundSpan, tool_round_spans, turn_spans
 
 
 @dataclass(frozen=True)
@@ -38,6 +39,20 @@ class CompactionPlan:
         return not self.removed
 
 
+def _round_is_emptied(messages: list[Message], span: ToolRoundSpan) -> bool:
+    """这条工具回合的结果是否**全部**已被 L1 清成占位符（= 只剩骨架）。
+
+    只看结果不看调用：`assistant(tool_calls)` 本身是"模型想做什么"的记录，
+    但结果没了它就没有信息量 —— 而且成对删除要求它们一起走。
+    """
+    results = [
+        m for m in messages[span.start:span.end] if isinstance(m, ToolMessage)
+    ]
+    return bool(results) and all(
+        m.content.strip() in KNOWN_PLACEHOLDERS for m in results
+    )
+
+
 def plan_compaction(
     messages: list[Message],
     *,
@@ -49,12 +64,19 @@ def plan_compaction(
     pinned_tools: frozenset[str] = frozenset(),
     allow_tool_rounds: bool = True,
     force_turns: bool = False,
+    emptied_rounds_only: bool = False,
 ) -> CompactionPlan:
     """算出"删哪些下标"。删不到东西时返回空计划（调用方据此跳过归档 / 记账）。
 
     `force_turns=True`：不管 token 水位，只要轮数多于 `keep_recent_turns` 就丢旧轮。
     用于"轮数超限"和手动 `/compact` 这两条**不靠 token** 的触发路径 —— 否则一个
     由轮数触发的压缩会因为没有越过 token 水位而什么都不做。
+
+    `emptied_rounds_only=True`（手动 `/compact` 的"尽力"档，W6-T8）：
+    ① L2(a) 同样不看 token 水位；② **额外**允许丢"最近 K 个窗口之内、但结果已被 L1
+    清成占位符"的工具回合 —— 那些回合只剩骨架（一条 assistant(tool_calls) + 占位符），
+    丢了不损失任何真实内容。为什么值得：短会话里窗口内全是这种空壳，不放开的话
+    `/compact` 永远"没东西可压"，用户以为命令坏了（需求 §5.6）。
     """
     _, spans = turn_spans(messages)
     rounds = tool_round_spans(messages, pinned_tools=pinned_tools)
@@ -63,7 +85,7 @@ def plan_compaction(
     freed = 0
 
     # ── L2(a)：工具回合，从最旧开始删到水位 ──
-    if allow_tool_rounds and usage_tokens > target_tokens:
+    if allow_tool_rounds and (usage_tokens > target_tokens or emptied_rounds_only):
         keep = max(0, int(keep_recent_tool_rounds))
         if keep > 0:
             # 受保护的是"最近 keep 个回合"（按位置算，含 pinned / 不完整的回合）
@@ -74,9 +96,15 @@ def plan_compaction(
             protected_from = len(messages)   # 0 = 不保底，全部可删
 
         for r in rounds:
-            if usage_tokens - freed <= target_tokens:
+            if not emptied_rounds_only and usage_tokens - freed <= target_tokens:
                 break
-            if r.start >= protected_from or not r.complete or r.pinned:
+            # 配对完整性优先于任何水位：缺结果的回合一律不动（否则历史会自相矛盾）
+            if not r.complete or r.pinned:
+                continue
+            inside_window = r.start >= protected_from
+            if inside_window and not (
+                emptied_rounds_only and _round_is_emptied(messages, r)
+            ):
                 continue
             freed += estimator.estimate_messages(messages[r.start:r.end])
             removed_rounds.update(range(r.start, r.end))

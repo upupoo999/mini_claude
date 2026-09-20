@@ -466,3 +466,23 @@ class TestPresenterTodoPanel(unittest.TestCase):
         self.presenter(RunCompleted(run_id="r1", status=RunStatus.COMPLETED))
         self.assertEqual(self.screen.todos, (), "运行结束就该把终端让回去")
         self.assertIsNone(self.screen.live)
+
+    def test_收面板后不留stdout代理(self):
+        """空闲期的终端必须**干净地**交回 prompt_toolkit（W6-T7 的核心不变式）。
+
+        为什么值得单独钉：Live 活动期间 Rich 会把 `sys.stdout` 换成 `FileProxy`
+        （`rich/live.py:195` 的 `_enable_redirect_io`），只往 console 里写。
+        prompt_toolkit 的输入循环从这里拿 stdout —— 如果 Run 结束后代理还在，
+        它的每次重绘都会被当成 Rich 的输出（还会触发 Live 重绘），两边各自记的
+        "屏幕上有什么"从此不一致。这个错误**只在真机上可见**，离线跑不出来，
+        所以只能用"stdout 是不是原对象"这种最朴素的判据在这里锁住。
+        """
+        import sys
+
+        from mini_claude.core.events import RunCompleted
+        from mini_claude.core.run import RunStatus
+
+        before = sys.stdout
+        self.presenter(self._event_todos())
+        self.presenter(RunCompleted(run_id="r1", status=RunStatus.COMPLETED))
+        self.assertIs(sys.stdout, before, "Live 停下时 Rich 会还原 sys.stdout")

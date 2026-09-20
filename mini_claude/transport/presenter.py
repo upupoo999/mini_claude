@@ -22,6 +22,8 @@ from mini_claude.core.errors import CATEGORY_LABELS
 from mini_claude.core.todos import TODO_TOOL_NAME, TodoFormatError, parse_todos
 from mini_claude.transport.screen import Screen
 from mini_claude.core.events import (
+    ContextCompressed,
+    ContextCompressStarted,
     Event,
     ModelCallCompleted,
     ModelCallRetried,
@@ -109,6 +111,40 @@ def _retry_text(event: ModelCallRetried) -> str:
         f"{label}，{event.delay_s:.1f}s 后重试"
         f"（第 {event.attempt + 1}/{event.max_attempts + 1} 次）"
     )
+
+
+def fmt_tokens(n: int) -> str:
+    """token 数 → 紧凑写法（`850` / `1.6k` / `18.2k`）。
+
+    与 `/status` 的占用行共用（口径必须一样：两处显示同一个数却写不同格式最容易被当成 bug）。
+    """
+    n = int(n)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}m"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}k"
+    return str(n)
+
+
+def compress_line(event: ContextCompressed) -> Text:
+    """压缩结果行：`⧉ 压缩上下文：移除 3 个工具回合 / 12 条消息（约 -1.6k tokens）`。
+
+    只报**真的发生了什么**：为 0 的部分不出现（"移除 0 条消息"是噪音）。
+    用 `Text` 而不是 markup 字符串：数字是算出来的，将来加内容不该担心方括号被吃掉。
+    """
+    parts = []
+    if event.removed_tool_rounds:
+        parts.append(f"{event.removed_tool_rounds} 个工具回合")
+    if event.removed_messages:
+        parts.append(f"{event.removed_messages} 条消息")
+    title = "手动压缩上下文" if event.kind == "manual" else "压缩上下文"
+    line = Text(f"⧉ {title}：移除 ", style="dim")
+    line.append(" / ".join(parts) or "部分内容", style="cyan")
+    if event.freed_tokens:
+        line.append(f"（约 -{fmt_tokens(event.freed_tokens)} tokens）", style="dim")
+    if event.summary_used:
+        line.append(" + 摘要", style="dim")
+    return line
 
 
 class Presenter(Protocol):
@@ -222,6 +258,13 @@ class RichPresenter:
                 self._screen.print(_result_panel("    " + _preview(event.result.strip()), "red"))  # 失败必显示
             elif self._show_results:
                 self._screen.print(_result_panel("    " + _preview(event.result.strip()), "dim"))  # 默认折叠
+        elif isinstance(event, ContextCompressStarted):
+            # 压缩里唯一会等几秒的步骤（调模型写摘要）：此时屏幕必须有反馈，
+            # 否则敲完 `/compact` 的观感就是"命令没反应"（W6-T8 需求 §5.5）。
+            self._screen.set_busy("正在压缩上下文…")
+        elif isinstance(event, ContextCompressed):
+            self._screen.set_busy(None)
+            self._screen.print(compress_line(event))
         elif isinstance(event, TodosUpdated):
             # 常驻面板（W6-T7）：运行期间显示，和流式窗口/等待提示同处一个 Live
             self._screen.set_todos(event.todos)

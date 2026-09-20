@@ -222,6 +222,38 @@ class CompressObserver(Protocol):
     async def after_compress(self, event: CompressEvent) -> list[ContextItem]: ...
 
 
+@dataclass(frozen=True)
+class CompressReport:
+    """一次**已提交**压缩的结果（给 UI / 轨迹用，W6-T8）。
+
+    字段刻意只放"用户能理解的事实"：移除了多少条消息 / 几个工具回合、估算释放多少 token、
+    有没有调模型生成摘要。不含内部下标集合 —— 面板要的是"发生了什么"，不是"删了哪几条"。
+    """
+    kind: str                 # auto | manual
+    removed_messages: int     # 移除的消息条数
+    removed_tool_rounds: int  # 其中属于工具回合的部分
+    freed_tokens: int         # 估算释放的 token（估算，不是真值）
+    summary_used: bool        # 是否真的写了摘要（摘要失败 → 只丢不摘）
+
+
+class CompressReporter(Protocol):
+    """压缩过程的上报端口（W6-T8）：让"压缩"这件事在屏幕上可见。
+
+    两个时机而非一个：
+    - `started`：**只在即将调模型生成摘要前**触发 —— 那是唯一会等几秒的步骤，
+      用户需要看到"在做事"（需求 §5.5 的硬要求：敲完 `/compact` 屏幕不许静止不动）。
+      纯裁剪（L1 / L2(a)）不调模型，只走 `finished`。
+    - `finished`：压缩已提交后给结果（数字 + 是否摘要）。
+
+    为什么同步方法：上报只做"发事件/置状态"，实现方不该在这里 await 任何东西
+    （`assembler` 会在压缩的关键路径上调它，一旦能 await 就等于把 UI 的延迟塞进压缩）。
+    实现：`runtime/loop` 的适配器 → 两个事件；由 `create_agent` 注入。
+    规则：抛错只告警（与 `CompressObserver` 同款）—— 观测的 bug 不该毁掉压缩。
+    """
+    def started(self, kind: str, ratio: float | None) -> None: ...
+    def finished(self, report: CompressReport) -> None: ...
+
+
 class ContextSource(Protocol):
     """上下文来源契约（选取策略）。
 

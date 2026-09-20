@@ -37,4 +37,27 @@ class RunConfig:
     retry_attempts: int = 2                    # 额外重试次数（0 = 不重试，回滚开关）
     retry_max_elapsed_s: float = 60.0          # 一次模型调用内累计等待上限（秒；0 = 不等待）
 
+    # ── 压缩档位（W6-T8）──
+    #: 档位名（占比从小到大）。UI 与文档都用这一套说法，避免"预警区/安全区"各叫各的。
+    COMPRESSION_LEVELS = ("safe", "warn", "trigger", "force")
+    #: 档位 → 面向用户的名字（`/status` 用）。与阈值同处一个类，
+    #: 加档位时不会漏掉某处文案。
+    COMPRESSION_LEVEL_LABELS = {
+        "safe": "安全", "warn": "预警", "trigger": "触发", "force": "强制",
+    }
+
+    def compression_level(self, ratio: float) -> str:
+        """占比 → 档位名（`safe` / `warn` / `trigger` / `force`）。
+
+        阈值与名字放在同一个类里：UI 只需要说"现在在哪个档"，
+        不该自己再写一遍 `>= 0.6` 这类判断（两处判断迟早会漂移）。
+        """
+        if ratio > self.compress_force_threshold:
+            return "force"
+        if ratio >= self.compress_threshold:
+            return "trigger"
+        if ratio >= self.compress_warn_ratio:
+            return "warn"
+        return "safe"
+
     # 决策：不做 USD 计价（各模型价格不同不可信），只统计 token + 轮数

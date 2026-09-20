@@ -97,6 +97,32 @@ class RunCompleted(Event):
 
 
 @dataclass(frozen=True, kw_only=True)
+class ContextCompressStarted(Event):
+    """一次压缩即将调模型生成摘要（W6-T8）。
+
+    为什么单独一个事件：这是压缩里唯一会等几秒的步骤，UI 要在这时显示等待提示；
+    纯裁剪（L1 / L2(a)）不调模型，不会发这个事件。
+    `ratio` = 触发时的上下文占比（估算），None 表示算不出来（没有窗口配置）。
+    """
+    kind: str                     # auto | manual
+    ratio: float | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ContextCompressed(Event):
+    """一次压缩已提交（W6-T8）。
+
+    发在历史**已经改完**之后：消费方（UI / 轨迹 / eval）看到的就是最终事实，
+    不需要自己判断"这次到底成没成"。
+    """
+    kind: str                     # auto | manual
+    removed_messages: int
+    removed_tool_rounds: int
+    freed_tokens: int             # 估算值（词/字符估算，不是 tokenizer 真值）
+    summary_used: bool
+
+
+@dataclass(frozen=True, kw_only=True)
 class TodosUpdated(Event):
     """待办列表被更新（W6-T5）。
 

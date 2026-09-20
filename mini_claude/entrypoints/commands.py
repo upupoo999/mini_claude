@@ -25,7 +25,8 @@ from mini_claude.core.todos import user_turns
 from mini_claude.core.todos import last_todos_in, render_panel, summarize
 from mini_claude.session.manager import SessionManager
 from mini_claude.session.store import list_sessions, load_session_data
-from mini_claude.transport.presenter import RichPresenter
+from mini_claude.config.run import RunConfig
+from mini_claude.transport.presenter import RichPresenter, fmt_tokens
 from mini_claude.entrypoints.ui import _console, fmt_ts, load_failure_reason, push_todos
 
 COMMANDS = [
@@ -114,6 +115,40 @@ def looks_like_command(line: str) -> bool:
     return not Path("/" + m.group(1)).exists()
 
 
+#: 归档的 trigger → 面向用户的来源。三档在归档里要分得开（排查用），
+#: 但在屏幕上只需要回答"是用户要的还是系统自己做的"。
+_TRIGGER_LABELS = {"manual": "手动", "trigger": "自动", "force": "自动·强制区"}
+
+
+def _trigger_label(trigger: str | None) -> str:
+    return _TRIGGER_LABELS.get(trigger or "", trigger or "?")
+
+
+def usage_numbers(asm) -> str:
+    """`18.2k / 32.8k（56%）` —— assembler 最近一次判定的上下文占用。
+
+    数字来自**判定同源**的那份估算（真实 usage 基线 + 增量，或纯字符估算），
+    所以它与"刚才为什么触发压缩"永远一致（两处各算一次是 bug 的温床）。
+    """
+    snap = asm.usage_snapshot()
+    window = fmt_tokens(snap["window"]) if snap["window"] else "?"
+    return f"{fmt_tokens(snap['tokens'])} / {window}（{snap['ratio']:.0%}）"
+
+
+def usage_text(asm) -> str:
+    """`/status` 的占用格：数字 + 档位 + 口径；还没判定过就说清"还没有数"。
+
+    口径**必须标明是估算**（需求 §5.5）：这里的数字是字符估算或"真实基线 + 增量"，
+    都不是 tokenizer 真值，写成精确值会让人以为能对账。
+    """
+    snap = asm.usage_snapshot()
+    if not snap["judged"]:
+        return "[dim]尚未判定（下一轮模型调用后建立）[/dim]"
+    level = RunConfig.COMPRESSION_LEVEL_LABELS.get(snap["level"], snap["level"])
+    basis = "真实基线 + 增量" if snap["basis"] == "baseline" else "字符估算"
+    return f"{usage_numbers(asm)} · {level}档 · {basis}"
+
+
 async def handle_repl_command(loop, session, line: str) -> bool:
     """处理 / 开头的命令：/compact /history /restore <seq>。返回 True 表示已消费。"""
     asm = getattr(loop, "_assembler", None)
@@ -125,13 +160,27 @@ async def handle_repl_command(loop, session, line: str) -> bool:
         if asm is None:
             _console.print("[yellow]no context assembler[/yellow]")
             return True
+        # 确保这个会话自己的压缩状态：不在 Run 里手动压缩也走会话状态，
+        # 否则会落到 assembler 的默认实例（进程级单例）→ 计的是别的会话的账。
+        # 注意这里**不碰** `turn_compress_done` —— 那是 `_maybe_compress`（自动路径）的
+        # 每轮门闸，`force_compress` 根本不查它（W6-T8 实测确认，见测试）。
+        ensure = getattr(loop, "ensure_session_state", None)
+        if ensure is not None:
+            ensure(session)
+        state = getattr(session, "state", None)
         before = len(asm.archiver.list_archives(asm.namespace))
-        await asm.force_compress(session.history)
-        # W4b：没删到东西就不会归档 —— 别对用户谎报"已压缩"
-        if len(asm.archiver.list_archives(asm.namespace)) > before:
-            _console.print("[dim]compressed (kept recent turns + archived snapshot)[/dim]")
-        else:
-            _console.print("[dim]nothing to compact[/dim]")
+        await asm.force_compress(session.history, state=state)
+        if len(asm.archiver.list_archives(asm.namespace)) == before:
+            # 没删到东西就不会归档（W4b）。说清"为什么没压"而不是 nothing to compact：
+            # 保留数是保底，没有可丢的内容是正常结果，不是命令失效。
+            snap = asm.usage_snapshot()
+            used = f" · 当前占用 {usage_numbers(asm)}" if snap["judged"] else ""
+            _console.print(
+                f"[dim]无需压缩：没有可丢的内容（保留最近 {snap['keep_recent_manual']} 轮 / "
+                f"{snap['keep_recent_tool_rounds']} 个工具回合）{used}[/dim]"
+            )
+        # 真压了：结果行由 ContextCompressed 事件渲染（presenter），这里不重复播报 ——
+        # 同一件事有两个来源时，数字迟早会对不上（W6-T8）。
         return True
     if line == "/history":
         if asm is None:
@@ -143,7 +192,7 @@ async def handle_repl_command(loop, session, line: str) -> bool:
             return True
         for a in archives:
             _console.print(
-                f"  [cyan][{a.get('seq')}][/cyan] {a.get('trigger','?')} | "
+                f"  [cyan][{a.get('seq')}][/cyan] {_trigger_label(a.get('trigger'))} | "
                 f"{a.get('turns_count','?')}轮/{a.get('message_count','?')}条 | "
                 '首="' + str(a.get('first_user','')) + '" | 末="' + str(a.get('last_user','')) + '"'
             )
@@ -270,6 +319,9 @@ def cmd_status(loop, session, plan, session_id: str = "?") -> None:
     else:
         stats_txt = "[dim]n/a[/dim]"
 
+    asm = getattr(loop, "_assembler", None)
+    context_txt = usage_text(asm) if asm is not None else "[dim]n/a[/dim]"
+
     _console.print("[bold cyan]Status[/bold cyan]")
     _console.print(f"  mode      {mode}")
     _console.print(f"  plan      {plan_txt}")
@@ -277,6 +329,7 @@ def cmd_status(loop, session, plan, session_id: str = "?") -> None:
     _console.print(f"  mcp       {mcp_txt}")
     _console.print(f"  skills    {skills_txt}")
     _console.print(f"  tokens    {stats_txt}")
+    _console.print(f"  context   {context_txt}")
 
 
 def cmd_resume(line: str, system_prompt: str):

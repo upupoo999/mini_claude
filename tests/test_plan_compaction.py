@@ -1,6 +1,7 @@
 """W4b-T2：工具回合切分 + B+K 裁剪判据（纯函数，无 async / 无 IO / 无模型）。"""
 import unittest
 
+from mini_claude.context.compressor import SNIP_PLACEHOLDER
 from mini_claude.context.plan import CompactionPlan, apply_compaction, plan_compaction
 from mini_claude.context.plan import boundary_message
 from mini_claude.context.token_estimator import TokenEstimator
@@ -199,6 +200,80 @@ class TestPlanCompaction(unittest.TestCase):
         plan = self.plan(msgs, usage_tokens=100, target_tokens=1000)
         self.assertTrue(plan.is_empty)
         self.assertEqual(plan.freed_tokens, 0)
+
+
+class TestEmptiedRoundsOnly(unittest.TestCase):
+    """手动 `/compact` 的"尽力"档（W6-T8）：**窗口内**只剩占位符的回合也可以丢。
+
+    为什么值得单钉：这是"手动压缩在短会话里必然 no-op"的解药，
+    而它动了自动路径最核心的不变式 —— 窗口内的回合默认受保护。
+    所以正反两面都要测：空壳能丢、有真实内容的绝不动。
+    """
+
+    def plan(self, msgs, **kw):
+        base = dict(
+            usage_tokens=100,          # 远低于水位：自动路径什么都不该动
+            target_tokens=1000,
+            keep_recent_tool_rounds=5,  # 三个回合全在"最近 5 个"窗口内
+            keep_recent_turns=15,
+            estimator=EST,
+        )
+        base.update(kw)
+        return plan_compaction(msgs, **base)
+
+    def _emptied(self, msgs, *round_indexes):
+        """把指定回合的结果换成 L1 占位符（模拟"已经被清成空壳"）。"""
+        out = list(msgs)
+        for i in round_indexes:
+            idx = 3 + i * 2                       # 结果消息的位置：2 = 第一个回合的调用
+            tc = out[idx].tool_call_id
+            out[idx] = ToolMessage(tool_call_id=tc, content=SNIP_PLACEHOLDER)
+        return out
+
+    def test_窗口内空壳回合可以丢(self):
+        msgs = self._emptied(one_turn(3), 0, 1)
+        self.assertTrue(self.plan(msgs).is_empty, "自动路径不该碰窗口内的回合")
+        plan = self.plan(msgs, emptied_rounds_only=True)
+        self.assertEqual(plan.removed, (2, 3, 4, 5))
+        self.assertEqual(plan.dropped_tool_rounds, 2)
+
+    def test_窗口内还有真实内容的回合不动(self):
+        msgs = self._emptied(one_turn(3), 0)      # 只有第 0 个是空壳
+        plan = self.plan(msgs, emptied_rounds_only=True)
+        self.assertEqual(plan.removed, (2, 3), "只丢空壳那一个")
+
+    def test_pinned的空壳也不丢(self):
+        msgs = self._emptied(one_turn(2, name="todo_write"), 0)
+        plan = self.plan(msgs, emptied_rounds_only=True,
+                         pinned_tools=frozenset({"todo_write"}))
+        self.assertTrue(plan.is_empty)
+
+    def test_不完整的空壳不丢(self):
+        """缺结果的回合连"空壳"都不算：配对不完整就一律不动（历史不能自相矛盾）。"""
+        msgs = [
+            SystemMessage(content="sys"),
+            UserMessage(content="req"),
+            AssistantMessage(content=None, tool_calls=[
+                ToolCall(id="a", name="read_file", arguments={}),
+                ToolCall(id="b", name="read_file", arguments={}),
+            ]),
+            ToolMessage(tool_call_id="a", content=SNIP_PLACEHOLDER),
+        ]
+        self.assertTrue(self.plan(msgs, emptied_rounds_only=True).is_empty)
+
+    def test_混合内容不算空壳(self):
+        """一个回合里只要有一条结果还有内容，整条回合就还有信息量。"""
+        msgs = [
+            SystemMessage(content="sys"),
+            UserMessage(content="req"),
+            AssistantMessage(content=None, tool_calls=[
+                ToolCall(id="a", name="read_file", arguments={}),
+                ToolCall(id="b", name="read_file", arguments={}),
+            ]),
+            ToolMessage(tool_call_id="a", content=SNIP_PLACEHOLDER),
+            ToolMessage(tool_call_id="b", content="真实内容"),
+        ]
+        self.assertTrue(self.plan(msgs, emptied_rounds_only=True).is_empty)
 
 
 # ── 应用 ─────────────────────────────────────────────────────
