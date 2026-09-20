@@ -497,7 +497,12 @@ class TestCliWiring(unittest.IsolatedAsyncioTestCase):
                 raise EOFError
             return value
 
+        # 必须 pin `_stdin_is_tty`：真终端里 EOF（Ctrl+D）不是「退出」而是「不退出、继续提示」
+        # （见 repl.run_repl 的 EOFError 分支），于是本用例会多要一次输入 →
+        # next(answers) 抛 StopIteration → 在协程里变成 RuntimeError。
+        # 不 pin 的话，测试结果取决于跑测试时 stdin 是不是 TTY（管道/CI 绿、真终端红）。
         with mock.patch.object(repl, "_HAS_PT", False), \
+             mock.patch.object(repl, "_stdin_is_tty", return_value=False), \
              mock.patch("mini_claude.entrypoints.ui.render_logo"), \
              mock.patch.object(repl, "save_session"), \
              mock.patch.object(repl, "load_session_data", return_value=None), \
