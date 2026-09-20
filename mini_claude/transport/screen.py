@@ -24,6 +24,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from collections.abc import Callable
 
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
@@ -33,10 +34,12 @@ from rich.text import Text
 class Screen:
     """终端输出的唯一入口（可注入 console；非交互时退化为纯文本）。"""
 
-    #: 长回答的刷新节流（字符数阈值 / 秒）——T3 会统一成帧率上限
-    LONG_OUTPUT_CHARS = 1000
-    MIN_INTERVAL_S = 0.2
-    MIN_DELTA_CHARS = 500
+    #: 流式刷新的最小间隔秒数（≈30fps）——W6-T3/B15。
+    #: 旧规则是"短回答每个 delta 都整屏重绘"，重绘次数跟着 **token 密度**线性涨：
+    #: 模型吐得越快，终端被重绘得越频繁（实测 32k 窗口那次总结就是被这个拖卡的）。
+    #: 统一按时间节流后，重绘次数只与 **时长** 有关，与 delta 密度解耦；
+    #: 30fps 已经高于人眼对"跟手"的判据，再密只是白刷终端。
+    MIN_INTERVAL_S = 1.0 / 30.0
     #: 等待提示的刷新频率（Hz）：只求"看得出在动"，不必更密（WSL 终端重绘不便宜）
     TICK_HZ = 4.0
     #: 等待提示的转圈字符（Braille 图案，与 Claude Code / Codex 同款观感）
@@ -47,15 +50,20 @@ class Screen:
         console: Console | None = None,
         *,
         interactive: bool | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self._console = console or Console(highlight=False)
         self._interactive = (
             self._console.is_terminal if interactive is None else interactive
         )
+        # 时钟注入（对齐 W5 的 RetryingModelProvider）：测试用假时钟喂几千个 delta，
+        # 零真实等待地数帧数 —— "降频有没有生效"要可测量，不能靠手感
+        self._monotonic = monotonic
         self._live: Live | None = None
         self._stream = ""
-        self._last_render = 0.0
-        self._last_len = 0
+        self._last_render: float | None = None
+        #: 本会话累计的流式重绘帧数（性能指标：渲染降频回归测试读它）
+        self.stream_frames = 0
         self._busy: str | None = None
         self._busy_since = 0.0
         self._ticker: threading.Thread | None = None
@@ -116,7 +124,7 @@ class Screen:
         if label == self._busy:
             return
         self._busy = label
-        self._busy_since = time.monotonic() if label else 0.0
+        self._busy_since = self._monotonic() if label else 0.0
         if not self._interactive:
             return
         self._refresh()
@@ -126,14 +134,20 @@ class Screen:
         """当前该显示的提示行：`⠹ 等待模型… 3.4s`（无提示时返回空串）。"""
         if not self._busy:
             return ""
-        elapsed = max(0.0, time.monotonic() - self._busy_since)
+        elapsed = max(0.0, self._monotonic() - self._busy_since)
         frame = self.SPINNER[int(elapsed * self.TICK_HZ) % len(self.SPINNER)]
         return f"{frame} {self._busy} {elapsed:.1f}s"
 
     # ── 流式 ─────────────────────────────────────────────────
 
     def push_stream(self, text: str) -> None:
-        """累积一段流式文本并（在交互模式下）刷新显示。"""
+        """累积一段流式文本并（在交互模式下）刷新显示。
+
+        节流口径：**距上一次重绘不足 `MIN_INTERVAL_S` 就只累积、不重绘**。
+        首帧永远立刻画出来（`_last_render is None`），所以"模型刚开始吐字"不会延迟；
+        期间被跳过的 delta 不会丢 —— 它们已经进了 `_stream`，下一帧（或流末的收尾帧）
+        会一次性画全，观感上是"跳帧"而不是"少字"。
+        """
         if not text:
             return
         if not self._interactive:
@@ -142,16 +156,10 @@ class Screen:
         if self._busy:
             self.set_busy(None)      # 有内容了：等待提示让位（互斥）
         self._stream += text
-        # 自适应节流：短回答每 delta 刷新（平滑）；长回答 200ms / 500 字符才刷新（防 O(n^2) 拖慢）
-        long_output = len(self._stream) > self.LONG_OUTPUT_CHARS
-        now = time.monotonic()
-        if (
-            not long_output
-            or now - self._last_render >= self.MIN_INTERVAL_S
-            or len(self._stream) - self._last_len >= self.MIN_DELTA_CHARS
-        ):
+        now = self._monotonic()
+        if self._last_render is None or now - self._last_render >= self.MIN_INTERVAL_S:
+            self.stream_frames += 1
             self._last_render = now
-            self._last_len = len(self._stream)
             self._refresh()
 
     def end_stream(self, renderable: RenderableType | None = None) -> None:
@@ -174,8 +182,7 @@ class Screen:
             self._live.stop()
             self._live = None
         self._stream = ""
-        self._last_render = 0.0
-        self._last_len = 0
+        self._last_render = None
         self._refresh()      # 若等待提示还在（重试场景），把 Live 重新支起来
 
     # ── 窗口 ─────────────────────────────────────────────────
