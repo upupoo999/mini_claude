@@ -125,17 +125,17 @@ class TestReplResumeCommand(unittest.TestCase):
     """回归：`/resume` 读会话时用了 UserMessage 却没 import → NameError，会话根本进不去。"""
 
     def test_resume_by_index_returns_restored_session(self):
-        from mini_claude.entrypoints import repl
+        from mini_claude.entrypoints import commands
 
         msgs = [SystemMessage(content="old sys"), UserMessage(content="第一轮")]
         sessions = [{"id": "s-abc", "updated_at": 0, "first_user": "第一轮", "n_turns": 1}]
         from mini_claude.session.store import SessionData
 
-        with mock.patch.object(repl, "list_sessions", return_value=sessions), \
-             mock.patch.object(repl, "load_session_data",
+        with mock.patch.object(commands, "list_sessions", return_value=sessions), \
+             mock.patch.object(commands, "load_session_data",
                                return_value=SessionData(meta={}, messages=msgs)), \
-             mock.patch.object(repl._console, "print"):
-            got = repl._cmd_resume("/resume 1", "NEW SYSTEM")
+             mock.patch.object(commands._console, "print"):
+            got = commands.cmd_resume("/resume 1", "NEW SYSTEM")
 
         self.assertIsNotNone(got)
         sid, session = got
@@ -146,37 +146,97 @@ class TestReplResumeCommand(unittest.TestCase):
         self.assertEqual(session.history[1].content, "第一轮")
 
     def test_resume_reports_corrupt_reason(self):
-        from mini_claude.entrypoints import repl
+        from mini_claude.entrypoints import commands
         from mini_claude.session.store import SessionData
 
         sessions = [{"id": "s-bad", "updated_at": 0, "first_user": "", "n_turns": 0}]
-        with mock.patch.object(repl, "list_sessions", return_value=sessions), \
-             mock.patch.object(repl, "load_session_data",
+        with mock.patch.object(commands, "list_sessions", return_value=sessions), \
+             mock.patch.object(commands, "load_session_data",
                                return_value=SessionData(status="corrupt")), \
-             mock.patch.object(repl._console, "print") as pr:
-            self.assertIsNone(repl._cmd_resume("/resume 1", "sys"))
+             mock.patch.object(commands._console, "print") as pr:
+            self.assertIsNone(commands.cmd_resume("/resume 1", "sys"))
         self.assertIn("文件损坏", str(pr.call_args_list))
 
     def test_resume_reports_unsupported_version(self):
-        from mini_claude.entrypoints import repl
+        from mini_claude.entrypoints import commands
         from mini_claude.session.store import SessionData
 
         sessions = [{"id": "s-new", "updated_at": 0, "first_user": "", "n_turns": 0}]
-        with mock.patch.object(repl, "list_sessions", return_value=sessions), \
-             mock.patch.object(repl, "load_session_data",
+        with mock.patch.object(commands, "list_sessions", return_value=sessions), \
+             mock.patch.object(commands, "load_session_data",
                                return_value=SessionData(status="unsupported_version")), \
-             mock.patch.object(repl._console, "print") as pr:
-            self.assertIsNone(repl._cmd_resume("/resume 1", "sys"))
+             mock.patch.object(commands._console, "print") as pr:
+            self.assertIsNone(commands.cmd_resume("/resume 1", "sys"))
         self.assertIn("更新版本", str(pr.call_args_list))
 
     def test_resume_bad_index_cancels(self):
-        from mini_claude.entrypoints import repl
+        from mini_claude.entrypoints import commands
 
         sessions = [{"id": "s-abc", "updated_at": 0, "first_user": "x", "n_turns": 1}]
-        with mock.patch.object(repl, "list_sessions", return_value=sessions), \
-             mock.patch.object(repl._console, "print"):
-            self.assertIsNone(repl._cmd_resume("/resume 9", "sys"))
+        with mock.patch.object(commands, "list_sessions", return_value=sessions), \
+             mock.patch.object(commands._console, "print"):
+            self.assertIsNone(commands.cmd_resume("/resume 9", "sys"))
 
+
+
+class TestReplResumeStartup(unittest.IsolatedAsyncioTestCase):
+    """`--resume` 的启动路径（`run_repl(resume=True)`）。
+
+    W6-T4 拆 `repl.py` 时才发现这条分支**没有任何用例**：搬迁时漏掉了 `UserMessage`
+    的 import，如果它在测试里跑过，那一刻就会是 NameError 而不是"全绿"。
+    """
+
+    async def _run(self, data, *, session_prompt="NEW SYS"):
+        from unittest import mock
+
+        from mini_claude.core.messages import UserMessage
+        from mini_claude.entrypoints import repl
+        from mini_claude.session.manager import SessionManager
+
+        printed: list[str] = []
+        seen: dict = {}
+
+        class FakeLoop:
+            model_name = "mock"
+            permission_mode = "default"
+            _policy = None
+            stats_ledger = None
+            session = SessionManager("")
+
+            async def run(self, run, task, prompt, session=None, run_config=None):
+                seen["prompt"] = prompt
+                seen["history"] = list(session.history)
+
+        with mock.patch.object(repl, "_HAS_PT", False), \
+             mock.patch.object(repl, "_stdin_is_tty", return_value=False), \
+             mock.patch("mini_claude.entrypoints.ui.render_logo"), \
+             mock.patch.object(repl, "load_session_data", return_value=data), \
+             mock.patch.object(repl, "save_session"), \
+             mock.patch.object(repl._console, "print",
+                               side_effect=lambda *a, **k: printed.append(str(a[0]) if a else "")), \
+             mock.patch("builtins.input", side_effect=EOFError):
+            await repl.run_repl(FakeLoop(), session_prompt, session_id="s-1", resume=True)
+        return printed, seen
+
+    async def test_恢复成功后提示并换掉system(self):
+        from mini_claude.core.messages import SystemMessage, UserMessage
+        from mini_claude.session.store import SessionData
+
+        msgs = [SystemMessage(content="old sys"), UserMessage(content="第一轮")]
+        printed, _ = await self._run(SessionData(meta={}, messages=msgs))
+
+        self.assertTrue(any("Resumed session" in line for line in printed), printed)
+        self.assertTrue(any("1 轮" in line for line in printed), printed)
+
+    async def test_损坏会话给出原因(self):
+        from mini_claude.session.store import SessionData
+
+        printed, _ = await self._run(SessionData(status="corrupt"))
+        self.assertTrue(any("文件损坏" in line for line in printed), printed)
+
+    async def test_没有这个会话就开新的(self):
+        printed, _ = await self._run(None)
+        self.assertTrue(any("No saved session" in line for line in printed), printed)
 
 class TestResumeIdResolution(unittest.TestCase):
     """--resume 解析：唯一默认 id / 无参=最近 / 指定 id。"""

@@ -7,7 +7,7 @@ from mini_claude.bootstrap.agent_factory import create_agent
 from mini_claude.config.agent import AgentConfig, ModelConfig
 from mini_claude.config.run import RunConfig
 from mini_claude.core.protocols import ModelResponse, Usage
-from mini_claude.entrypoints.repl import handle_repl_command
+from mini_claude.entrypoints.commands import handle_repl_command
 from mini_claude.models.mock import MockModel
 from mini_claude.observability.stats import StatsHook, StatsLedger
 from mini_claude.transport.approval import AutoApproveHandler

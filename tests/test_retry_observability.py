@@ -231,7 +231,7 @@ class TestLoopCounter(unittest.IsolatedAsyncioTestCase):
 
 class TestStatsLine(unittest.IsolatedAsyncioTestCase):
     async def test_stats_显示重试次数(self):
-        from mini_claude.entrypoints.repl import _cmd_stats
+        from mini_claude.entrypoints.commands import cmd_stats
 
         provider, _, _ = _wrapped()
         events: list = []
@@ -251,15 +251,15 @@ class TestStatsLine(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             loop.stats_ledger = StatsLedger(path=Path(tmp) / "s.jsonl", launch_id="s1")
             buf = io.StringIO()
-            import mini_claude.entrypoints.repl as repl_mod
-            original = repl_mod._console
-            repl_mod._console = Console(
+            import mini_claude.entrypoints.commands as commands_mod
+            original = commands_mod._console
+            commands_mod._console = Console(
                 file=buf, force_terminal=True, width=80, no_color=True, highlight=False
             )
             try:
-                self.assertTrue(_cmd_stats(loop))
+                self.assertTrue(cmd_stats(loop))
             finally:
-                repl_mod._console = original
+                commands_mod._console = original
         self.assertIn("retries", buf.getvalue())
         self.assertIn("1 次", buf.getvalue())
 

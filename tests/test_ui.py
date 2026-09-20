@@ -9,7 +9,7 @@ from mini_claude.core.events import (
     RunCompleted, RunStarted, ToolCallCompleted, ToolCallStarted,
 )
 from mini_claude.core.run import RunStatus
-from mini_claude.entrypoints.repl import _cmd_status, handle_repl_command
+from mini_claude.entrypoints.commands import cmd_status, handle_repl_command
 from mini_claude.models.mock import MockModel
 from mini_claude.transport.approval import AutoApproveHandler
 from mini_claude.transport.presenter import (
@@ -86,7 +86,7 @@ class TestStreamingWindow(unittest.TestCase):
 
 class TestModeCommand(unittest.IsolatedAsyncioTestCase):
     async def test_mode_switch(self):
-        from mini_claude.entrypoints.repl import _cmd_mode
+        from mini_claude.entrypoints.commands import cmd_mode
         config = AgentConfig(
             model=ModelConfig(name="mock"), system_prompt="s",
             tools=["run_shell"], permission_mode="default",
@@ -110,7 +110,7 @@ class TestModeCommand(unittest.IsolatedAsyncioTestCase):
 
 class TestUnknownCommand(unittest.TestCase):
     def test_looks_like_command(self):
-        from mini_claude.entrypoints.repl import _looks_like_command
+        from mini_claude.entrypoints.commands import looks_like_command as _looks_like_command
         self.assertTrue(_looks_like_command("/excute"))     # 拼错的命令 → 应本地拒绝
         self.assertTrue(_looks_like_command("/foo"))
         self.assertFalse(_looks_like_command("/tmp 是什么"))  # 正常提问 → 发给模型
@@ -122,7 +122,7 @@ class TestUnknownCommand(unittest.TestCase):
         self.assertFalse(_looks_like_command("/etc 里有什么"))             # 路径 → 发给模型
 
     def test_suggest_command(self):
-        from mini_claude.entrypoints.repl import _suggest_command
+        from mini_claude.entrypoints.commands import suggest_command as _suggest_command
         self.assertIn("/mode", _suggest_command("/model default"))
         self.assertIn("/execute", _suggest_command("/excute"))
         self.assertEqual(_suggest_command("/nonexistentcmd"), "")  # 差太远 → 不乱猜
@@ -211,7 +211,7 @@ class TestReplUICommands(unittest.IsolatedAsyncioTestCase):
             is_active = False
             path = None
 
-        _cmd_status(loop, None, _Plan())   # 不抛异常
+        cmd_status(loop, None, _Plan())   # 不抛异常
 
 
 class TestWaitIndicator(unittest.TestCase):
@@ -354,7 +354,7 @@ class TestReplEmptyInput(unittest.IsolatedAsyncioTestCase):
                 raise EOFError
 
         with mock.patch.object(repl, "_HAS_PT", False), \
-             mock.patch.object(repl, "render_logo"), \
+             mock.patch("mini_claude.entrypoints.ui.render_logo"), \
              mock.patch.object(repl, "save_session"), \
              mock.patch.object(repl, "load_session_data", return_value=None), \
              mock.patch.object(repl._console, "print"), \
@@ -401,7 +401,7 @@ class TestReplExitKeys(unittest.IsolatedAsyncioTestCase):
         # 必须在 patch 生效的 with 里 await：协程体是在 await 时才执行的
         with mock.patch.object(repl, "_HAS_PT", False), \
              mock.patch.object(repl, "_stdin_is_tty", return_value=tty), \
-             mock.patch.object(repl, "render_logo"), \
+             mock.patch("mini_claude.entrypoints.ui.render_logo"), \
              mock.patch.object(repl, "save_session"), \
              mock.patch.object(repl, "load_session_data", return_value=None), \
              mock.patch.object(repl._console, "print"), \
@@ -464,7 +464,7 @@ class TestReplSurvivesRunAbort(unittest.IsolatedAsyncioTestCase):
 
         printed: list[str] = []
         with mock.patch.object(repl, "_HAS_PT", False), \
-             mock.patch.object(repl, "render_logo"), \
+             mock.patch("mini_claude.entrypoints.ui.render_logo"), \
              mock.patch.object(repl, "save_session") as saved, \
              mock.patch.object(repl, "load_session_data", return_value=None), \
              mock.patch.object(repl._console, "print",

@@ -237,7 +237,7 @@ class TestMCPEndToEnd(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcp_view_command(self):
         """/mcp 只读查看：列出 server + 工具详情，不做运行时增删。"""
-        from mini_claude.entrypoints.repl import handle_repl_command
+        from mini_claude.entrypoints.commands import handle_repl_command
 
         config = AgentConfig(
             model=ModelConfig(name="mock"),

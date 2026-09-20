@@ -9,7 +9,7 @@ from mini_claude.config.run import RunConfig
 from mini_claude.context.skill_source import SkillSource
 from mini_claude.core.protocols import ToolContext
 from mini_claude.core.run import Run
-from mini_claude.entrypoints.repl import handle_repl_command
+from mini_claude.entrypoints.commands import handle_repl_command
 from mini_claude.models.mock import MockModel
 from mini_claude.tools.builtin.skill import SkillLibrary, make_read_skill_tool
 from mini_claude.transport.approval import AutoApproveHandler

@@ -480,7 +480,7 @@ class TestCliWiring(unittest.IsolatedAsyncioTestCase):
             return value
 
         with mock.patch.object(repl, "_HAS_PT", False), \
-             mock.patch.object(repl, "render_logo"), \
+             mock.patch("mini_claude.entrypoints.ui.render_logo"), \
              mock.patch.object(repl, "save_session"), \
              mock.patch.object(repl, "load_session_data", return_value=None), \
              mock.patch.object(repl._console, "print"), \
