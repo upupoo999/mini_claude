@@ -23,6 +23,7 @@ from mini_claude.core.run import Run, RunStatus
 from mini_claude.models.mock import MockModel
 from mini_claude.models.retry import RetryingModelProvider
 from mini_claude.observability.recorder import JsonlRecorder, event_to_dict
+from mini_claude.observability.tracing import load_events_from_file
 from mini_claude.runtime.loop import AgentLoop
 from mini_claude.session.manager import SessionManager
 from mini_claude.tools.builtin import register_builtin_tools
@@ -55,10 +56,8 @@ class TestRetryEvent(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             recorder = JsonlRecorder(paths=StoragePaths(root=Path(tmp)))
             recorder(_event())
-            rows = [
-                json.loads(line)
-                for line in recorder.path_for("r1").read_text(encoding="utf-8").splitlines()
-            ]
+            # 读方入口：跳过首行版本头（W6-T11）
+            rows = load_events_from_file(recorder.path_for("r1"))
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["type"], "ModelCallRetried")
         self.assertEqual(rows[0]["run_id"], "r1")

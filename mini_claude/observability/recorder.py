@@ -1,6 +1,13 @@
 """JsonlRecorder —— 把事件流追加写入 <run_id>.jsonl。
 
 用法：loop 的 event_sink 指向 recorder 实例即可。
+
+落盘格式（W6-T11）：
+- 每个 `<run_id>.jsonl` 的**首行**是一条版本头记录（`{"type": "header", ...}`），
+  不是事件：读方必须先跳过它（`tracing.read_trajectory` 已经这么做）
+- `index.jsonl` 每行带 `"v": EVENT_SCHEMA_VERSION`
+为什么要写：轨迹是跨进程的对外数据（第三方脚本 / 评测回放），读方得先知道能不能解析；
+没有版本号时只能试着手动解析、解析失败也说不清是"坏了"还是"格式不认识"。
 """
 from __future__ import annotations
 
@@ -10,8 +17,9 @@ import time
 from pathlib import Path
 from typing import Any
 
+from mini_claude import __version__
 from mini_claude.config.paths import DEFAULT as DEFAULT_PATHS, StoragePaths, ensure_dir
-from mini_claude.core.events import Event
+from mini_claude.core.events import EVENT_SCHEMA_VERSION, Event, header_record
 from mini_claude.core.messages import ToolCall
 from mini_claude.core.run import RunStatus
 from mini_claude.core.events import RunStarted
@@ -74,9 +82,19 @@ class JsonlRecorder:
         day = time.strftime("%Y-%m-%d", time.localtime(event.timestamp))
         day_dir = self._dir / day
         day_dir.mkdir(parents=True, exist_ok=True)
+        path = day_dir / f"{event.run_id}.jsonl"
+        self._ensure_header(path, event.timestamp)
         line = json.dumps(event_to_dict(event), ensure_ascii=False, default=str)
-        with open(day_dir / f"{event.run_id}.jsonl", "a", encoding="utf-8") as f:
+        with open(path, "a", encoding="utf-8") as f:
             f.write(line + "\n")
+
+    def _ensure_header(self, path: Path, ts: float) -> None:
+        """首行写版本头（仅当文件不存在或为空）。已有内容 = 续写，不重复写。"""
+        if path.exists() and path.stat().st_size > 0:
+            return
+        header = header_record(__version__, created=ts)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(header, ensure_ascii=False) + "\n")
 
     def _index(self, event: RunStarted) -> None:
         day = time.strftime("%Y-%m-%d", time.localtime(event.timestamp))
@@ -87,6 +105,7 @@ class JsonlRecorder:
             "cwd": event.cwd,
             "launch_id": self._launch_id,
             "file": f"{day}/{event.run_id}.jsonl",
+            "v": EVENT_SCHEMA_VERSION,   # 读方先看它再决定能不能解析（缺省 = v1）
         }
         with open(self.index_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(entry, ensure_ascii=False) + "\n")

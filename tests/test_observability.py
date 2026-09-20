@@ -1,4 +1,5 @@
 """可观测性测试：recorder 落盘 + tracing 渲染。"""
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -27,7 +28,6 @@ class TestObservability(unittest.TestCase):
         self.assertNotEqual(path.parent.name, "runs")  # 不是平铺，在日期子目录
 
         # index 内容
-        import json
         entry = json.loads(rec.index_path.read_text().strip().split("\n")[0])
         self.assertEqual(entry["run_id"], "r1")
         self.assertEqual(entry["launch_id"], "s-test")
@@ -44,7 +44,9 @@ class TestObservability(unittest.TestCase):
         path = rec.path_for("r1")
         self.assertTrue(path.exists())
         lines = path.read_text().strip().split("\n")
-        self.assertEqual(len(lines), 4)
+        # 4 个事件 + 首行版本头（W6-T11）
+        self.assertEqual(len(lines), 5)
+        self.assertEqual(json.loads(lines[0])["type"], "header")
 
         trace = render_trajectory_from_file(path)
         self.assertIn("r1 started", trace)

@@ -307,7 +307,7 @@ class TestTrajectory(unittest.TestCase):
         import json
 
         from mini_claude.observability.recorder import JsonlRecorder, event_to_dict
-        from mini_claude.observability.tracing import render_trajectory
+        from mini_claude.observability.tracing import load_events_from_file, render_trajectory
 
         tmp = tempfile.mkdtemp()
         rec = JsonlRecorder(runs_dir=tmp)
@@ -316,11 +316,13 @@ class TestTrajectory(unittest.TestCase):
             run_id="r1", kind="auto", removed_messages=12, removed_tool_rounds=3,
             freed_tokens=1600, summary_used=True,
         ))
-        line = (Path(tmp) / time.strftime("%Y-%m-%d") / "r1.jsonl").read_text().splitlines()[0]
-        self.assertEqual(json.loads(line)["type"], "ContextCompressStarted")
+        path = Path(tmp) / time.strftime("%Y-%m-%d") / "r1.jsonl"
+        # 读方入口会跳过首行的版本头（W6-T11）；原始首行是 header 而不是事件
+        self.assertEqual(json.loads(path.read_text().splitlines()[0])["type"], "header")
 
-        events = [json.loads(x) for x in
-                  (Path(tmp) / time.strftime("%Y-%m-%d") / "r1.jsonl").read_text().splitlines()]
+        events = load_events_from_file(path)
+        self.assertEqual([e["type"] for e in events],
+                         ["ContextCompressStarted", "ContextCompressed"])
         out = render_trajectory(events)
         self.assertIn("compressing context (auto @83%)", out)
         self.assertIn("compacted (auto): -3 tool rounds / 12 msgs (~1600 tok) +summary", out)

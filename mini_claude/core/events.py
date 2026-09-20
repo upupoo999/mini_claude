@@ -24,10 +24,32 @@ from .todos import TodoItem
 #: 新增 / 重命名 / 修改语义的字段时递增此常量。
 #: 用途：读方（`--trace` 查看器、eval 回放、第三方分析脚本）先看版本号，
 #: 再决定能否解析；不认识的版本应明确报错，而不是猜着解析。
-#: 写入位置：轨迹文件头（由 observability 的 recorder 在 W6 落盘）与 index 行。
-#: 语义：1 = 首个带版本号的格式；此前的旧文件视为无版本（v0）。
-#: 2 = 新增 `TodosUpdated`（W6-T5）。读方能识别它就知道"可能有待办事件"。
+#: 写入位置：轨迹文件**首行的版本头**（`header_record()`）+ `index.jsonl` 每行的 `"v"`。
+#: 语义：1 = 首个带版本号的格式（旧文件没有版本头，按这一版读）。
+#: 2 = 新增 `TodosUpdated`（W6-T5）+ 版本头落盘（W6-T11）。
 EVENT_SCHEMA_VERSION = 2
+
+#: 轨迹文件首行「版本头」的记录类型。它**不是事件**：读方（`--trace` / eval / 第三方脚本）
+#: 必须跳过它，不能算进事件统计。
+HEADER_TYPE = "header"
+
+#: 没有版本头的旧轨迹按这一版处理（形状与 v2 兼容：新版只是多了几种事件类型）。
+LEGACY_SCHEMA_VERSION = 1
+
+
+def header_record(cli_version: str, *, created: float | None = None) -> dict[str, Any]:
+    """轨迹文件首行的版本头。`created` 默认取当前时间。"""
+    return {
+        "type": HEADER_TYPE,
+        "schema_version": EVENT_SCHEMA_VERSION,
+        "cli_version": cli_version,
+        "created": time.time() if created is None else created,
+    }
+
+
+def is_header(record: dict[str, Any]) -> bool:
+    """这一行是不是版本头（而不是事件）。"""
+    return record.get("type") == HEADER_TYPE
 
 
 @dataclass(frozen=True, kw_only=True)

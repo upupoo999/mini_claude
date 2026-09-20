@@ -12,6 +12,7 @@ import uuid
 from pathlib import Path
 
 from rich.console import Console
+from rich.text import Text
 
 from mini_claude.bootstrap.agent_factory import attach_mcp_tools, create_agent
 from mini_claude.execution import BwrapExecEnv
@@ -25,7 +26,11 @@ from mini_claude.entrypoints.plan import generate_plan_path
 from mini_claude.entrypoints.ui import _console   # 与 REPL 共用一个 Console（见下方 Screen）
 from mini_claude.observability.recorder import JsonlRecorder
 from mini_claude.observability.stats import StatsHook, StatsLedger
-from mini_claude.observability.tracing import render_trajectory_from_file
+from mini_claude.core.events import EVENT_SCHEMA_VERSION, LEGACY_SCHEMA_VERSION
+from mini_claude.observability.tracing import (
+    TrajectoryVersionError,
+    render_trajectory_from_file,
+)
 from mini_claude.session.store import list_sessions
 from mini_claude.runtime.hooks import ProtectDotenvHook, RunSummaryHook
 from mini_claude.config.agent import AgentConfig
@@ -325,16 +330,25 @@ def run_cli() -> None:
                 sys.exit(1)
             Console().print("[bold cyan]最近轨迹 (--trace <run_id>)[/bold cyan]")
             for r in reversed(rows):
+                # 版本比本机新 → 标出来（不然点进去才发现读不了，白跑一趟）
+                v = r.get("v", LEGACY_SCHEMA_VERSION)
+                newer = "  [yellow](需要更新的 CLI)[/yellow]" if v > EVENT_SCHEMA_VERSION else ""
                 Console().print(
                     f"  [cyan]{r.get('run_id')}[/cyan]  {r.get('file','?')}  "
-                    f"[dim]{str(r.get('task',''))[:50]}[/dim]"
+                    f"[dim]{str(r.get('task',''))[:50]}[/dim]{newer}"
                 )
             return
         path = rec.path_for(args.trace)
         if not path.is_file():
             Console().print(f"[red]trace {args.trace} not found (先 --record 跑一次，或 --trace 看列表)[/red]")
             sys.exit(1)
-        Console().print(render_trajectory_from_file(path))
+        try:
+            # Text：轨迹里的 `[run]` / `[traj]` 是报告自己的标记，不是 Rich 的样式标签
+            # （当标记交给 Rich 解析的话会被当成未知样式吞掉）
+            Console().print(Text(render_trajectory_from_file(path)))
+        except TrajectoryVersionError as e:
+            Console().print(f"[red]{e}[/red]")
+            sys.exit(1)
         return
 
     try:
