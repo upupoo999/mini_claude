@@ -17,25 +17,46 @@ from pathlib import Path
 from mini_claude.bootstrap.agent_factory import create_agent
 from mini_claude.config.agent import AgentConfig, ModelConfig
 from mini_claude.config.run import RunConfig
-from mini_claude.core.messages import AssistantMessage, ToolCall, ToolMessage, UserMessage
-from mini_claude.core.protocols import ToolContext
+from mini_claude.context.archiver import CompactArchiver
+from mini_claude.context.assembler import ContextAssembler
+from mini_claude.context.state import CompressionState
+from mini_claude.context.todo_inject import TodoSnapshotInjector
+from mini_claude.core.messages import (
+    AssistantMessage,
+    Message,
+    SystemMessage,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
+from mini_claude.core.protocols import CompressEvent, ToolContext
 from mini_claude.core.run import Run
 from mini_claude.core.todos import (
     MAX_TODOS,
+    REMINDER_MARK,
     TODO_TOOL_NAME,
     TodoBoard,
     TodoFormatError,
     TodoItem,
+    is_todo_reminder,
     last_todos_in,
     parse_todos,
     render_panel,
+    render_reminder,
+    render_snapshot,
+    stale_rounds,
     summarize,
+    user_turns,
 )
 from mini_claude.core.events import TodosUpdated
 from mini_claude.models.mock import MockModel
 from mini_claude.tools.builtin.todo import make_todo_write_tool
 from mini_claude.transport.approval import AutoApproveHandler
 from mini_claude.transport.presenter import NullPresenter
+
+
+def _event() -> CompressEvent:
+    return CompressEvent(trigger="trigger", dropped_turns=3, kept_turns=2)
 
 
 def _items(*specs) -> list[dict]:
@@ -211,10 +232,30 @@ class TestTodoWriteTool(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(caps.concurrency_safe, "写状态必须串行，事件顺序才有保证")
 
 
+class _RecordingModel:
+    """记录每次模型调用看到的完整消息（断言"模型真的看到了提醒"要用它）。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+        self.seen: list[list[Message]] = []
+
+    async def complete(self, messages, tools=None):
+        self.seen.append(list(messages))
+        return await self._inner.complete(messages, tools)
+
+    async def stream(self, messages, tools=None, on_delta=None):
+        self.seen.append(list(messages))
+        return await self._inner.stream(messages, tools, on_delta=on_delta)
+
+    @property
+    def remaining(self) -> int:
+        return self._inner.remaining
+
+
 class _E2E(unittest.IsolatedAsyncioTestCase):
     """跑真 loop（MockModel 脚本化）—— 工具 → 板子 → 事件 → 历史 整条链。"""
 
-    def _agent(self, script, *, tools=(TODO_TOOL_NAME, "read_file")):
+    def _agent(self, script, *, tools=(TODO_TOOL_NAME, "read_file"), model=None):
         self.events: list = []
         self.tmp = tempfile.mkdtemp()
         loop = create_agent(
@@ -225,7 +266,7 @@ class _E2E(unittest.IsolatedAsyncioTestCase):
             run_config=RunConfig(),
             approval=AutoApproveHandler(),
             presenter=NullPresenter(),
-            model=MockModel(script),
+            model=model or MockModel(script),
             checkpoint_root=self.tmp,
         )
         loop._event_sink = self.events.append      # 直接收事件（不经过 presenter）
@@ -341,6 +382,22 @@ class TestTodosCommand(unittest.TestCase):
         self.loop.todo_board = None
         self.assertIn("not available", self._run("/todos"))
 
+    def test_clear_同时收起常驻面板(self):
+        """面板是显示层：清空板子必须把常驻面板一起收掉，否则屏幕上还留着待办。"""
+        pushed: list = []
+
+        class _Screen:
+            def set_todos(self, todos):
+                pushed.append(todos)
+
+        self.loop.screen = _Screen()
+        self._run("/todos clear")
+        self.assertEqual(pushed, [], "空板子没什么可清 → 不推（免得白重绘）")
+
+        self.loop.todo_board.update(parse_todos(_items(("a", "pending"))))
+        self._run("/todos clear")
+        self.assertEqual(pushed, [()])
+
 
 class TestTodoBoardSyncOnResume(unittest.TestCase):
     """换会话 / 回滚归档后，面板必须跟着历史走（否则显示的是别的会话的状态）。"""
@@ -363,3 +420,271 @@ class TestTodoBoardSyncOnResume(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ── T6：快照 / 提醒 / nag 判定 ────────────────────────────────
+
+class TestSnapshotAndReminder(unittest.TestCase):
+    """快照与提醒文案：给模型看的东西不许截断，且必须可识别为"内部消息"。"""
+
+    def test_快照全量不截断(self):
+        todos = parse_todos(_items(*[(f"t{i}", "pending") for i in range(10)]))
+        snapshot = render_snapshot(todos)
+        self.assertEqual(len(snapshot.splitlines()), 10)
+        # 与面板的差别：面板会省行，快照不会（省行会让模型以为待办变少了）
+        self.assertNotIn("more)", snapshot)
+        self.assertEqual(len(render_panel(todos)), 6)
+
+    def test_快照标记与面板一致(self):
+        todos = parse_todos(_items(("a", "completed"), ("b", "in_progress"), ("c", "pending")))
+        self.assertEqual(render_snapshot(todos).splitlines(), render_panel(todos, max_lines=None))
+
+    def test_提醒带内部标记且含快照(self):
+        todos = parse_todos(_items(("读源码", "in_progress")))
+        text = render_reminder(todos, stale_rounds=3)
+        self.assertTrue(text.startswith(REMINDER_MARK))
+        self.assertIn(render_snapshot(todos), text)
+        self.assertIn("3 turns", text)
+        self.assertIn("empty list", text, "必须给出「全部完成就传空列表」这个出口")
+
+    def test_只有带标记的_user_消息算提醒(self):
+        self.assertTrue(is_todo_reminder(UserMessage(content=REMINDER_MARK + "\nx")))
+        self.assertFalse(is_todo_reminder(UserMessage(content="先说话\n" + REMINDER_MARK)))
+        self.assertFalse(is_todo_reminder(UserMessage(content="普通用户消息")))
+        self.assertFalse(is_todo_reminder(AssistantMessage(content=REMINDER_MARK)))
+
+    def test_轮数统计不含提醒(self):
+        msgs = [
+            UserMessage(content="第一句"),
+            AssistantMessage(content="ok"),
+            UserMessage(content=render_reminder(parse_todos(_items(("a", "pending"))), stale_rounds=3)),
+            UserMessage(content="第二句"),
+        ]
+        self.assertEqual(user_turns(msgs), 2)
+
+
+class TestStaleRounds(unittest.TestCase):
+    """nag 判定的唯一输入：距最近锚点过了几轮用户消息。"""
+
+    def _history(self, *bodies, todo_at=None):
+        """构造历史：每个 body 一轮（user + assistant），todo_at 指定哪轮带 todo_write 结果。"""
+        msgs: list[Message] = [SystemMessage(content="s")]
+        for i, body in enumerate(bodies):
+            msgs.append(UserMessage(content=body))
+            if i == todo_at:
+                call = ToolCall(id=f"c{i}", name=TODO_TOOL_NAME, arguments={})
+                msgs.append(AssistantMessage(content=None, tool_calls=[call]))
+                msgs.append(ToolMessage(tool_call_id=f"c{i}", content=json.dumps(
+                    {"todos": _items(("a", "in_progress")), "summary": "0/1 completed"},
+                    ensure_ascii=False,
+                )))
+            else:
+                msgs.append(AssistantMessage(content="ok"))
+        return msgs
+
+    def test_没有锚点时按最久算(self):
+        self.assertEqual(stale_rounds(self._history("一", "二", "三", "四")), 3)
+
+    def test_锚点之后的轮数(self):
+        # 第 2 轮写了待办 → 之后还有 2 轮用户消息
+        self.assertEqual(stale_rounds(self._history("一", "二", "三", "四", todo_at=1)), 2)
+
+    def test_刚好写过待办时归零(self):
+        self.assertEqual(stale_rounds(self._history("一", "二", todo_at=1)), 0)
+
+    def test_提醒本身是锚点_不会重复计数(self):
+        """不认提醒的话，下一轮又数到阈值 → 每轮刷一条。"""
+        msgs = self._history("一", "二", "三", todo_at=0)
+        msgs.append(UserMessage(content=render_reminder(
+            parse_todos(_items(("a", "pending"))), stale_rounds=3)))
+        msgs.append(UserMessage(content="四"))
+        self.assertEqual(stale_rounds(msgs), 1)
+
+    def test_新的_todo_write_覆盖旧的锚点(self):
+        msgs = self._history("一", "二", "三", todo_at=0)
+        msgs.append(UserMessage(content=render_reminder(
+            parse_todos(_items(("a", "pending"))), stale_rounds=3)))
+        msgs.extend(self._history("四", todo_at=0)[1:])   # 用户又写了一次待办
+        self.assertEqual(stale_rounds(msgs), 0)
+
+    def test_limit_到达即停(self):
+        msgs = self._history(*[str(i) for i in range(9)], todo_at=0)
+        self.assertEqual(stale_rounds(msgs, limit=3), 3)
+        self.assertEqual(stale_rounds(msgs, limit=99), 8)
+
+
+class TestTodoSnapshotInjector(unittest.IsolatedAsyncioTestCase):
+    """压缩后重注入：把板子上的待办补回上下文（板子空则什么都不补）。"""
+
+    def test_实现_CompressObserver_契约(self):
+        """装配层按鸭子类型调用：必须是 async after_compress（同步函数在 await 时才炸）。"""
+        self.assertTrue(
+            asyncio.iscoroutinefunction(TodoSnapshotInjector(TodoBoard()).after_compress)
+        )
+
+    async def test_空板子不注入(self):
+        items = await TodoSnapshotInjector(TodoBoard()).after_compress(_event())
+        self.assertEqual(items, [])
+
+    async def test_非空板子注入一条快照(self):
+        board = TodoBoard()
+        board.update(parse_todos(_items(("读源码", "completed"), ("写测试", "in_progress"))))
+        items = await TodoSnapshotInjector(board).after_compress(_event())
+
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0].kind, "todo")
+        self.assertIn(render_snapshot(board.todos), items[0].text)
+
+    async def test_压缩后下一轮真的注入了快照(self):
+        """接线验证：真 assembler + 真板子 + 真归档 → 快照出现在下一轮消息里。"""
+        from tests.test_compression import cfg, make_turns, tmp_paths
+
+        tmp = tempfile.mkdtemp()
+        asm = ContextAssembler(config=cfg(), archiver=CompactArchiver(paths=tmp_paths(tmp)))
+        board = TodoBoard()
+        board.update(parse_todos(_items(("读源码", "in_progress"))))
+        asm.add_compress_observer(TodoSnapshotInjector(board))
+        msgs = make_turns(5)
+        st = CompressionState()
+
+        await asm.assemble(msgs, state=st, revision=0)      # 触发压缩 → 攒下 pending
+        out = await asm.assemble(msgs, state=st, revision=0)
+        self.assertTrue(any("[>] 读源码" in (m.content or "") for m in out))
+        self.assertEqual(st.pending_injections, [], "注入一次后清空")
+
+
+class TestNagWiring(_E2E):
+    """跑真 loop：多轮不碰待办 → 提醒恰好一条、进历史、模型看得见。"""
+
+    def _agent(self, script, **kw):
+        self.rec = _RecordingModel(MockModel(script))
+        return super()._agent(script, model=self.rec, **kw)
+
+    async def _say(self, loop, task, *, first=False):
+        run = Run(run_id=f"r-{task}", task=task, cwd=Path(self.tmp))
+        await loop.run(run, task, "sys", session=None if first else loop.session)
+        return run
+
+    async def test_三轮不更新只提醒一次(self):
+        loop = self._agent([
+            [("todo_write", {"todos": _items(("读源码", "in_progress"))})],
+            "ok", "ok", "ok", "ok", "ok", "ok",
+        ])
+        for i in range(6):
+            await self._say(loop, f"第{i}轮", first=(i == 0))
+
+        reminders = [m for m in loop.session.history if is_todo_reminder(m)]
+        self.assertEqual(len(reminders), 1, "第 4 轮触发一次；之后锚点是提醒本身，不许每轮刷")
+        self.assertIn("[>] 读源码", reminders[0].content)
+
+        # 位置：提醒排在"第 4 轮"的用户消息之后（前 3 轮都不到阈值）
+        users = [m for m in loop.session.history if isinstance(m, UserMessage)]
+        self.assertEqual(users.index(reminders[0]), 4)
+
+    async def test_模型确实收到提醒且只收到一条(self):
+        """只进历史不发给模型 = 提醒形同虚设，所以两边都要断言。"""
+        loop = self._agent([
+            [("todo_write", {"todos": _items(("读源码", "in_progress"))})],
+            "ok", "ok", "ok", "ok",
+        ])
+        for i in range(4):
+            await self._say(loop, f"第{i}轮", first=(i == 0))
+
+        # 前 4 次调用（第 1 轮的 2 次 + 第 2/3 轮）都没有；第 5 次（第 4 轮）才有
+        sent = [[m.content or "" for m in call] for call in self.rec.seen]
+        self.assertEqual([any(REMINDER_MARK in c for c in call) for call in sent],
+                         [False, False, False, False, True])
+        # 同一次调用里只出现一条（assemble 可能把历史原样返回，重复 append 会出两条）
+        self.assertEqual(sum(1 for c in sent[-1] if REMINDER_MARK in c), 1)
+
+    async def test_历史原样返回时不重复追加(self):
+        """`assemble` 无注入时把历史原样返回 —— 那时发送列表就是历史，不许 append 两次。
+
+        这类"两个引用指向同一个 list"的写法最容易在重构后悄悄变成重复注入，
+        所以直接对判定函数钉一个单测，不依赖某条 e2e 路径恰好走到哪一支。
+        """
+        from mini_claude.session.manager import SessionManager
+
+        loop = self._agent([])
+        loop.todo_board.update(parse_todos(_items(("a", "pending"))))
+
+        session = SessionManager("sys")
+        for i in range(3):
+            session.add_user(f"第{i}轮")
+
+        sent = session.history                      # 同一份对象（无注入的那条路径）
+        loop._maybe_remind_todos(session, sent)
+        self.assertEqual(len([m for m in sent if isinstance(m, UserMessage)]), 4)
+
+        session.add_user("再一轮")
+        copied = list(session.history)              # 复制品（有注入的那条路径）
+        loop._maybe_remind_todos(session, copied)
+        self.assertEqual(len([m for m in copied if is_todo_reminder(m)]), 1)
+
+    async def test_面板为空时永不提醒(self):
+        loop = self._agent(["ok", "ok", "ok", "ok"])
+        for i in range(4):
+            await self._say(loop, f"第{i}轮", first=(i == 0))
+
+        self.assertEqual([m for m in loop.session.history if is_todo_reminder(m)], [])
+
+
+class TestTodoPanelE2E(unittest.IsolatedAsyncioTestCase):
+    """真 loop + 真 Presenter + 模拟终端：面板在运行期出现，收尾时收掉（W6-T7）。"""
+
+    async def test_面板随运行出现_随run结束收起(self):
+        from rich.console import Console
+
+        from mini_claude.core.events import RunCompleted
+        from mini_claude.transport.presenter import RichPresenter
+        from mini_claude.transport.screen import Screen
+        from tests.terminal import Terminal, TerminalFile
+
+        term = Terminal(width=60, height=20)
+        screen = Screen(Console(
+            file=TerminalFile(term), force_terminal=True, width=60, height=20, no_color=True,
+        ))
+        # Live 活动时 Rich 会替换 sys.stdout —— 用完必须收干净（否则测试输出会被写进模拟终端）
+        self.addCleanup(lambda: (screen.end_stream(), screen.set_todos(())))
+
+        tmp = tempfile.mkdtemp()
+        loop = create_agent(
+            config=AgentConfig(
+                model=ModelConfig(name="mock"), system_prompt="s",
+                tools=[TODO_TOOL_NAME, "read_file"], permission_mode="default",
+            ),
+            run_config=RunConfig(),
+            approval=AutoApproveHandler(),
+            presenter=NullPresenter(),
+            model=MockModel([
+                [("todo_write", {"todos": _items(("读源码", "in_progress"))})],
+                "done",
+            ]),
+            checkpoint_root=tmp,
+        )
+
+        presenter = RichPresenter(streaming=False, screen=screen)
+        screens: list[list[str]] = []
+
+        def sink(event):
+            presenter(event)
+            screens.append([ln for ln in term.visible if ln])
+
+        loop._event_sink = sink
+        await loop.run(Run(run_id="r1", task="多步任务", cwd=Path(tmp)), "多步任务", "sys")
+
+        # 面板出现在待办事件之后（那一刻屏幕上确实有它）
+        def has_panel(snap: list[str]) -> bool:
+            return any(ln.startswith("☑ ") and "completed" in ln for ln in snap)
+
+        panel_idx = [i for i, snap in enumerate(screens) if has_panel(snap)]
+        self.assertTrue(panel_idx, "运行期间面板必须可见")
+        first = screens[panel_idx[0]]
+        self.assertIn("☑ 0/1 completed · 读源码", first, "摘要行")
+        self.assertIn("[>] 读源码", first, "待办行")
+        self.assertIn("  ☑ Todo (0/1)", first, "工具行仍在（面板不吞掉普通打印）")
+
+        # 收尾：面板收掉（终端让回去），答案留在屏幕上
+        self.assertFalse(has_panel(screens[-1]), "Run 结束后面板不该还挂着")
+        self.assertTrue(any("done" in ln for ln in screens[-1]))
+        self.assertIsInstance(loop.session.history[-1], AssistantMessage)

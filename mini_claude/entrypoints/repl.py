@@ -43,6 +43,7 @@ from mini_claude.entrypoints.ui import (
     load_failure_reason,
     make_prompt_session,
     print_plan_guide,
+    push_todos,
     render_banner,
     stdin_is_tty as _stdin_is_tty,
 )
@@ -54,11 +55,15 @@ def sync_todo_board(loop, session) -> None:
     面板是**投影**（真相在历史的 `todo_write` 结果里，见 `core/todos.py`）。
     不重建的话，`/resume` 切到另一个会话时会继续显示上一个会话的待办 ——
     比空着更糟（用户会以为那是当前会话的状态）。
+
+    重建完要**推给屏幕**：这条路径没有 `TodosUpdated` 事件（不是模型写的待办），
+    不推的话底部状态栏会一直显示上一个会话的进度。
     """
     board = getattr(loop, "todo_board", None)
     if board is None or session is None:
         return
     board.rebuild(last_todos_in(session.history))
+    push_todos(loop, board.todos)
 
 
 class _InterruptWatcher:

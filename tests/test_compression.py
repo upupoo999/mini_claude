@@ -113,6 +113,29 @@ class TestLayer0Fixes(unittest.TestCase):
 # ── 归档 ──────────────────────────────────────────────────────
 
 class TestArchiver(unittest.IsolatedAsyncioTestCase):
+    async def test_归档预览不算内部提醒(self):
+        """nag 提醒不是用户说的话：/history 里的首末句都要跳过它。"""
+        from mini_claude.core.todos import parse_todos, render_reminder
+
+        tmp = tempfile.mkdtemp()
+        arch = CompactArchiver(paths=tmp_paths(tmp))
+        reminder = render_reminder(
+            parse_todos([{"content": "a", "activeForm": "A", "status": "pending"}]),
+            stale_rounds=3,
+        )
+        msgs = [
+            SystemMessage(content="sys"),
+            UserMessage(content=reminder),      # 极端：提醒排在最前面
+            UserMessage(content="真实提问"),
+            AssistantMessage(content="ok"),
+            UserMessage(content=reminder),
+        ]
+        arch.snapshot("s-rem", msgs, trigger="trigger", seq=1)
+
+        entry = arch.list_archives("s-rem")[0]
+        self.assertEqual(entry["first_user"], "真实提问")
+        self.assertEqual(entry["last_user"], "真实提问")
+
     async def test_snapshot_list_load(self):
         tmp = tempfile.mkdtemp()
         arch = CompactArchiver(paths=tmp_paths(tmp))

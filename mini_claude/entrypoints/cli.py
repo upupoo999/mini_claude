@@ -22,6 +22,7 @@ from mini_claude.bootstrap.system_prompt import (
     plan_mode_section,
 )
 from mini_claude.entrypoints.plan import generate_plan_path
+from mini_claude.entrypoints.ui import _console   # 与 REPL 共用一个 Console（见下方 Screen）
 from mini_claude.observability.recorder import JsonlRecorder
 from mini_claude.observability.stats import StatsHook, StatsLedger
 from mini_claude.observability.tracing import render_trajectory_from_file
@@ -38,6 +39,7 @@ from mini_claude.core.run import Run
 from mini_claude.transport.approval import AutoApproveHandler, CLIApprovalHandler
 from mini_claude.tools.mcp import discover_mcp_config, load_mcp_config
 from mini_claude.transport.presenter import MultiSink, RichPresenter
+from mini_claude.transport.screen import Screen
 
 from .repl import run_repl
 
@@ -343,7 +345,11 @@ def run_cli() -> None:
         Console().print(f"[red]{e}[/red]")
         sys.exit(1)
     repl_run_config = run_config_from_specs(app)   # REPL 每轮用（CLI 开关不参与）
-    presenter = RichPresenter(streaming=True)
+    # 终端的**唯一**写入者：Presenter 的 Live 与 REPL 的 print 必须走同一个 Console
+    # （W6-T7）。两个 Console 各自持一份 Live 引用的话，一边打印就绕过了另一边的重绘钩子，
+    # 屏幕上出现残缺的 Live 区域 —— T2 离线实测记录里记过这个坑。
+    screen = Screen(console=_console)
+    presenter = RichPresenter(streaming=True, screen=screen)
     # MCP：自动发现 .mini_claude/mcp.json（可选能力，缺失不影响启动）
     mcp_servers = []
     try:
@@ -386,6 +392,7 @@ def run_cli() -> None:
         bash_env=bash_env,
     )
     loop.stats_ledger = stats_ledger
+    loop.screen = screen      # 常驻面板/状态栏的出口（/resume、/todos clear 要用）
 
     async def _main() -> None:
         # MCP：连接服务器并注册远端工具（失败只警告，不影响 agent 运行）

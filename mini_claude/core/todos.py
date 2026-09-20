@@ -27,6 +27,14 @@ STATUSES = ("pending", "in_progress", "completed")
 #: 状态 → 渲染标记（面板 / 快照 / 工具行共用同一套）
 STATUS_MARKS = {"completed": "[x]", "in_progress": "[>]", "pending": "[ ]"}
 
+#: 状态 → 样式**名**（不是 Rich 对象：core 不认识 Rich）。
+#: 展示层照抄即可 —— 这样"哪一行该暗、哪一行该亮"只有一处定义，
+#: 常驻面板（Live）与底部状态栏不会各写一套。
+STATUS_STYLES = {"completed": "dim", "in_progress": "yellow", "pending": ""}
+
+#: 面板标题（一行摘要）：`☑ 1/3 completed · Running tests`
+PANEL_TITLE = "☑"
+
 #: nag 的默认阈值：锚点之后累计多少个用户轮还没碰待办就提醒一次。
 #: 3 是"够宽容"与"还来得及"的折中 —— 2 轮太吵（正常一次探索就可能占 2 轮），
 #: 5 轮之后模型往往已经把待办忘干净了。
@@ -123,6 +131,27 @@ def render_panel(todos, *, max_lines: int | None = 6) -> list[str]:
         return lines
     keep = max(0, max_lines - 1)
     return lines[:keep] + [f"... (+{len(lines) - keep} more)"]
+
+
+def panel_rows(todos, *, max_lines: int = 6) -> list[tuple[str, str]]:
+    """常驻面板的一整块：`[(文本, 样式名), ...]`，含标题行与截断；空列表 → `[]`。
+
+    为什么返回 `(文本, 样式名)` 而不是 Rich 对象：core 不认识 Rich，
+    但"面板长什么样"必须只有一个出处 —— `transport` 拿它拼 Rich，`entrypoints`
+    拿它拼状态栏文案。样式名是两层共用的最小公约数。
+
+    标题用 `summarize()`：面板被截断时，"有几项 / 哪项在做"必须还能读出来。
+    """
+    todos = tuple(todos)
+    if not todos:
+        return []
+    rows = [(f"{PANEL_TITLE} {summarize(todos)}", "cyan")]
+    for i, line in enumerate(render_panel(todos, max_lines=max_lines)):
+        # 截断尾巴是自己生成的（render_panel 的 `... (+N more)`），单独给暗色；
+        # 其余行与 todos 一一对应（截断只是取前缀，不重排）
+        style = "dim" if line.startswith("...") else STATUS_STYLES.get(todos[i].status, "")
+        rows.append((line, style))
+    return rows
 
 
 def render_snapshot(todos) -> str:

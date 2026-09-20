@@ -39,6 +39,32 @@ class TestSystemPrompt(unittest.TestCase):
         self.assertNotIn("# Environment", p_off)
 
 
+class TestPlanningSections(unittest.TestCase):
+    """能力相关的提示词模块与启用清单联动（有工具才有引导）。"""
+
+    def test_有_todo_write_才追加规划段(self):
+        from mini_claude.bootstrap.system_prompt import planning_sections
+
+        self.assertEqual(planning_sections(["read_file"]), [])
+        self.assertEqual(planning_sections([]), [])
+        self.assertEqual(planning_sections(None), [])
+        sections = planning_sections(["read_file", "todo_write"])
+        self.assertEqual(len(sections), 1)
+        self.assertIn("todo_write", sections[0])
+
+    def test_缺省提示词不含规划段(self):
+        """默认提示词与"没启用待办"的构建结果一致 —— 不会有人以为模型默认就会记待办。"""
+        from mini_claude.bootstrap.system_prompt import DEFAULT_SYSTEM_PROMPT, planning_sections
+
+        self.assertEqual(build_system_prompt(extra_sections=planning_sections([])),
+                         DEFAULT_SYSTEM_PROMPT)
+
+    def test_frozenset_也能传(self):
+        from mini_claude.bootstrap.system_prompt import planning_sections
+
+        self.assertEqual(len(planning_sections(frozenset({"todo_write"}))), 1)
+
+
 class TestClaudeMdSource(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.mkdtemp()

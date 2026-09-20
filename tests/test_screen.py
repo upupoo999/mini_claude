@@ -342,3 +342,127 @@ class TestScreenStreamThrottle(unittest.TestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class TestScreenTodoPanel(unittest.TestCase):
+    """常驻待办面板（W6-T7）：与流式/等待提示**同处一个 Live**，且不许把屏幕撑爆。
+
+    每个用例都在 `addCleanup` 里收面板：Live 活动期间 Rich 会把 `sys.stdout`
+    换成自己的代理（`_enable_redirect_io`），断言中途失败如果没收干净，
+    unittest 自己的输出会被写进模拟终端 —— 排查时看不到"Ran N tests"会非常费解。
+    """
+
+    def _emu(self, rows: int = 12, width: int = 40):
+        term, screen = _emu(rows=rows, width=width)
+        self.addCleanup(lambda: (screen.end_stream(), screen.set_todos(())))
+        return term, screen
+
+    @staticmethod
+    def _todos(*specs):
+        from mini_claude.core.todos import parse_todos
+
+        return parse_todos([
+            {"content": c, "activeForm": c, "status": s} for c, s in specs
+        ])
+
+    def test_set_todos_起Live并显示面板(self):
+        term, s = self._emu()
+        self.assertIsNone(s.live, "没待办时不该有 Live")
+        s.set_todos(self._todos(("a", "in_progress"), ("b", "pending")))
+        self.assertIsNotNone(s.live)
+        self.assertIn("☑ 0/2 completed · a", term.text())
+        self.assertEqual(term.lines_with("[>] a"), ["[>] a"])
+        self.assertEqual(term.lines_with("[ ] b"), ["[ ] b"])
+
+    def test_清空面板收起Live(self):
+        term, s = self._emu()
+        s.set_todos(self._todos(("a", "pending")))
+        s.set_todos(())
+        self.assertIsNone(s.live, "面板没了就该把终端让回去（空闲期归 prompt_toolkit）")
+        self.assertEqual([ln for ln in term.visible if ln], [])
+
+    def test_重复推同一份不重绘(self):
+        term, s = self._emu()
+        todos = self._todos(("a", "pending"))
+        s.set_todos(todos)
+        before = term.bytes_written
+        s.set_todos(todos)          # 每次工具结果后都会被推一次 → 必须幂等
+        self.assertEqual(term.bytes_written, before)
+
+    def test_面板占用写进窗口预算(self):
+        """不扣面板行数的话，"面板出现"本身就会把 Live 顶出屏幕（B13 的触发条件）。"""
+        _, s = self._emu(rows=12)
+        self.assertEqual(s.stream_height(), 11, "无面板：只留 1 行安全边距")
+        s.set_todos(self._todos(("a", "pending"), ("b", "pending")))
+        self.assertEqual(s.stream_height(), 8, "12 - 1 边距 - 3 行面板")
+        s.set_busy("等待模型…")
+        self.assertEqual(s.stream_height(), 7, "等待提示也要占一行")
+        s.set_busy(None)
+
+    def test_面板与流式同屏不溢出(self):
+        """回归判据与 B13 同款：回滚区不许出现半成品（= Live 高过屏幕）。"""
+        term, s = self._emu(rows=12, width=40)
+        s.set_todos(self._todos(("a", "in_progress"), ("b", "pending")))
+        s.push_stream("\n".join(f"line-{i:02d}" for i in range(30)))
+        s.end_stream()
+
+        visible = [ln for ln in term.visible if ln]
+        self.assertTrue(any("line-29" in ln for ln in visible), "最新内容要在屏幕上")
+        self.assertEqual(term.lines_with("☑ 0/2 completed · a"), ["☑ 0/2 completed · a"],
+                         "面板要在屏幕上（流式还在时）")
+        for line in term.scrollback:
+            self.assertNotIn("line-", line, "流式窗口不许把半成品推进回滚区")
+
+    def test_面板存在时普通打印仍插在区域上方(self):
+        """Live 与普通打印共存靠的是 Rich 的 render hook —— 面板在场也必须成立。"""
+        term, s = self._emu()
+        s.set_todos(self._todos(("a", "in_progress")))
+        s.print("  📖 Read (a.py)")
+        s.print("  📖 Read (a.py) ✓")
+        lines = [ln for ln in term.visible if ln]
+        self.assertIn("☑ 0/1 completed · a", lines)
+        self.assertLess(lines.index("  📖 Read (a.py)"), lines.index("☑ 0/1 completed · a"),
+                        "工具行要在面板上方（面板贴底，位置稳定）")
+
+    def test_非交互模式不画面板(self):
+        term, s = _emu(interactive=False)
+        s.set_todos(self._todos(("a", "pending")))
+        self.assertEqual(term.text().strip(), "", "管道/CI 里不该有面板")
+        self.assertIsNone(s.live)
+        s.set_todos(())
+
+
+class TestPresenterTodoPanel(unittest.TestCase):
+    """事件 → 面板的接线：`TodosUpdated` 出现，`RunCompleted` 收起（W6-T7）。"""
+
+    def setUp(self):
+        from mini_claude.transport.presenter import RichPresenter
+
+        term, screen = _emu()
+        self.addCleanup(lambda: (screen.end_stream(), screen.set_todos(())))
+        self.term, self.screen = term, screen
+        self.presenter = RichPresenter(streaming=True, screen=screen)
+
+    @staticmethod
+    def _event_todos():
+        from mini_claude.core.todos import parse_todos
+        from mini_claude.core.events import TodosUpdated
+
+        return TodosUpdated(
+            run_id="r1",
+            todos=parse_todos([{"content": "读源码", "activeForm": "读源码中", "status": "in_progress"}]),
+        )
+
+    def test_待办事件推面板(self):
+        self.presenter(self._event_todos())
+        self.assertEqual(self.screen.todos[0].content, "读源码")
+        self.assertIn("[>] 读源码", self.term.text())
+
+    def test_RunCompleted收起面板(self):
+        from mini_claude.core.events import RunCompleted
+        from mini_claude.core.run import RunStatus
+
+        self.presenter(self._event_todos())
+        self.presenter(RunCompleted(run_id="r1", status=RunStatus.COMPLETED))
+        self.assertEqual(self.screen.todos, (), "运行结束就该把终端让回去")
+        self.assertIsNone(self.screen.live)

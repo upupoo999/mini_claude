@@ -26,7 +26,7 @@ from mini_claude.core.todos import last_todos_in, render_panel, summarize
 from mini_claude.session.manager import SessionManager
 from mini_claude.session.store import list_sessions, load_session_data
 from mini_claude.transport.presenter import RichPresenter
-from mini_claude.entrypoints.ui import _console, fmt_ts, load_failure_reason
+from mini_claude.entrypoints.ui import _console, fmt_ts, load_failure_reason, push_todos
 
 COMMANDS = [
     "/help", "/compact", "/history", "/restore", "/undo", "/stats", "/status",
@@ -346,6 +346,7 @@ def cmd_todos(loop, line: str) -> bool:
         return True
     if line.split()[1:2] == ["clear"]:
         if board.clear():
+            push_todos(loop, ())       # 常驻面板跟着清（否则屏幕上还留着已清空的待办）
             _console.print("[dim]待办面板已清空（模型上下文里的记录不动）[/dim]")
         else:
             _console.print("[dim]没有待办可清[/dim]")

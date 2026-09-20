@@ -7,6 +7,7 @@ from pathlib import Path
 from mini_claude.config.paths import StoragePaths
 from mini_claude.config.run import RunConfig
 from mini_claude.core.messages import SystemMessage, UserMessage
+from mini_claude.core.todos import parse_todos, render_reminder
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
 from mini_claude.entrypoints.cli import resolve_resume
@@ -72,6 +73,24 @@ class TestSessionResume(unittest.IsolatedAsyncioTestCase):
         manager.restore(loaded)
         self.assertEqual(len(manager.history), 2)
         self.assertEqual(manager.history[1].content, "hi")
+
+    def test_元数据的轮数不算内部提醒(self):
+        """提醒是我们注入的 user 消息：算进"N 轮 / 首句"会让 /resume 列表跟用户记得的对不上。"""
+        reminder = render_reminder(
+            parse_todos([{"content": "a", "activeForm": "A", "status": "pending"}]),
+            stale_rounds=3,
+        )
+        msgs = [
+            SystemMessage(content="sys"),
+            UserMessage(content=reminder),          # 提醒排在真实的用户话之前（极端情形）
+            UserMessage(content="真实提问"),
+        ]
+        save_session("sess-remind", msgs, cwd=str(self.work), paths=self.paths)
+
+        entry = next(e for e in list_sessions(str(self.work), paths=self.paths)
+                     if e["id"] == "sess-remind")
+        self.assertEqual(entry["n_turns"], 1)
+        self.assertEqual(entry["first_user"], "真实提问")
 
     def test_load_missing_returns_none(self):
         self.assertIsNone(load_session("nonexistent", str(self.work), paths=self.paths))

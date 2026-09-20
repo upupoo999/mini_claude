@@ -87,6 +87,70 @@ class TestToolbarText(unittest.TestCase):
             "<b>default</b> [PLAN] | mock 1234 tok",
         )
 
+    def test_有板子时面板排在状态行之前(self):
+        from mini_claude.core.todos import TodoBoard, parse_todos
+
+        loop = _FakeLoop()
+        board = TodoBoard()
+        board.update(parse_todos([
+            {"content": "fix <a> bug", "activeForm": "Fixing", "status": "in_progress"},
+        ]))
+        loop.todo_board = board
+
+        lines = ui.toolbar_text(
+            loop, self._plan(), default_mode="default", default_model="mock"
+        ).splitlines()
+        self.assertEqual(lines[0], "☑ 0/1 completed · fix &lt;a&gt; bug", "面板在前")
+        self.assertEqual(lines[-1], "<b>default</b> | mock", "状态行永远在最后")
+        self.assertNotIn("<a>", "\n".join(lines),
+                         "待办是模型写的：< > 必须转义，否则被 prompt_toolkit 当标签解析")
+
+    def test_面板行数有上限(self):
+        from mini_claude.core.todos import TodoBoard, parse_todos
+
+        loop = _FakeLoop()
+        board = TodoBoard()
+        board.update(parse_todos([
+            {"content": f"t{i}", "activeForm": f"T{i}", "status": "pending"} for i in range(9)
+        ]))
+        loop.todo_board = board
+
+        lines = ui.toolbar_text(
+            loop, self._plan(), default_mode="default", default_model="mock"
+        ).splitlines()
+        self.assertEqual(len(lines), 1 + ui.TOOLBAR_TODO_LINES + 1, "摘要 + 待办行 + 状态行")
+        self.assertEqual(lines[-2], "... (+6 more)", "超出的收成一行提示")
+
+    def test_push_todos_没有屏幕时静默(self):
+        from mini_claude.core.todos import TodoBoard, parse_todos
+
+        loop = _FakeLoop()
+        board = TodoBoard()
+        board.update(parse_todos([{"content": "a", "activeForm": "A", "status": "pending"}]))
+        loop.todo_board = board
+        ui.push_todos(loop)          # 没有 screen → 不抛
+        ui.push_todos(loop, ())      # 显式传空也走同一路径
+
+    def test_push_todos_把板子推给屏幕(self):
+        from mini_claude.core.todos import TodoBoard, parse_todos
+
+        pushed: list = []
+
+        class _Screen:
+            def set_todos(self, todos):
+                pushed.append(tuple(todos))
+
+        loop = _FakeLoop()
+        board = TodoBoard()
+        board.update(parse_todos([{"content": "a", "activeForm": "A", "status": "pending"}]))
+        loop.todo_board = board
+        loop.screen = _Screen()
+
+        ui.push_todos(loop)                      # 默认读板子
+        ui.push_todos(loop, board.todos)         # 显式传值
+        ui.push_todos(loop, ())                  # 清面板
+        self.assertEqual([len(p) for p in pushed], [1, 1, 0])
+
     def test_模式取运行中的实时值而非启动值(self):
         class _Policy:
             _mode = "bypassPermissions"

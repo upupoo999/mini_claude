@@ -437,6 +437,24 @@ class TestCliWiring(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(config.system_prompt, "学术助手")
         self.assertEqual(config.permission_mode, "plan")
 
+    def test_规划引导跟着启用清单走(self):
+        """提示词里提 todo_write 而清单里没有它 → 模型会去调一个不存在的工具。"""
+        from mini_claude.entrypoints.cli import build_config
+
+        off, _ = build_config(self._args(), self._app(agent={"tools": ["read_file"]}))
+        self.assertNotIn("todo_write", off.system_prompt)
+
+        on, _ = build_config(self._args(), self._app())
+        self.assertIn("# Planning with Todos", on.system_prompt)
+        self.assertIn("todo_write", on.system_prompt)
+
+    def test_自定义提示词不被拼接(self):
+        """用户接管 system_prompt 时我们不加料 —— 他们自己说的算。"""
+        from mini_claude.entrypoints.cli import build_config
+
+        config, _ = build_config(self._args(), self._app(agent={"system_prompt": "学术助手"}))
+        self.assertEqual(config.system_prompt, "学术助手")
+
     def test_cli_开关覆盖配置的权限模式(self):
         from mini_claude.entrypoints.cli import build_config
 

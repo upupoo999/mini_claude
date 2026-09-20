@@ -28,6 +28,7 @@ from mini_claude.core.events import (
     ModelCallStarted,
     RunCompleted,
     RunStarted,
+    TodosUpdated,
     ToolCallCompleted,
     ToolCallStarted,
 )
@@ -221,9 +222,16 @@ class RichPresenter:
                 self._screen.print(_result_panel("    " + _preview(event.result.strip()), "red"))  # 失败必显示
             elif self._show_results:
                 self._screen.print(_result_panel("    " + _preview(event.result.strip()), "dim"))  # 默认折叠
+        elif isinstance(event, TodosUpdated):
+            # 常驻面板（W6-T7）：运行期间显示，和流式窗口/等待提示同处一个 Live
+            self._screen.set_todos(event.todos)
         elif isinstance(event, RunCompleted):
             self._screen.set_busy(None)   # 任何收尾路径都不留残影
             self._stop_stream()
+            # 面板只活在 Run 期间：Run 一结束就该把终端让回 prompt_toolkit
+            # （否则那个 Live 会一直挂在那儿，和下一轮的输入行抢屏幕）。
+            # 空闲期的待办显示由底部状态栏承担（entrypoints/ui.py）。
+            self._screen.set_todos(())
             self._render_completed(event.status, event.error)
 
     def set_verbose(self, on: bool) -> None:
