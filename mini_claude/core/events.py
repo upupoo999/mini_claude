@@ -142,6 +142,7 @@ class ContextCompressed(Event):
     removed_tool_rounds: int
     freed_tokens: int             # 估算值（词/字符估算，不是 tokenizer 真值）
     summary_used: bool
+    warning: str | None = None    # 降级说明（摘要失败 / 归档写不出去），正常压缩为 None
 
 
 @dataclass(frozen=True, kw_only=True)

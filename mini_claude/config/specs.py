@@ -36,7 +36,14 @@ class ConfigError(Exception):
 
     定义在这里（而不是 loader）是因为解析器要用它，而 loader 反过来 import 解析器。
     `mini_claude.config.loader.ConfigError` 仍然可用（re-export）。
+
+    `summary` 是**第一条**（一句话说清哪里不对）。CLI 启动时只打印它 ——
+    否则用户启动一次就被几十行模板刷屏（W6-T12）；完整模板用 `mini-claude config` 看。
     """
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+        self.summary = message.splitlines()[0] if message else message
 
 
 #: 顶层允许的键（其余 → 告警忽略）

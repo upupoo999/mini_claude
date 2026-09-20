@@ -110,7 +110,9 @@ class TestCliConfigWiring(unittest.TestCase):
             with self.assertRaises(SystemExit) as ctx:
                 cli.run_cli()
         self.assertEqual(ctx.exception.code, 1)
-        self.assertIn("配置缺失啦", str(printed.call_args))
+        # 两行：一行说清哪里不对 + 一行说清"已退出、去哪看模板"（W6-T12）
+        out = "\n".join(str(c.args[0]) for c in printed.call_args_list)
+        self.assertIn("配置缺失啦", out)
 
 
 class TestCliConfigSubcommand(unittest.TestCase):

@@ -17,6 +17,7 @@ import logging
 from typing import Any, Awaitable, Callable, Iterable
 
 from mini_claude.config.run import RunConfig
+from mini_claude.core.errors import ModelCallError
 from mini_claude.core.messages import Message, SystemMessage, UserMessage
 from mini_claude.core.protocols import (
     CompressEvent,
@@ -37,6 +38,16 @@ from .turns import split_turns, turn_spans
 
 # 摘要器签名：输入被压缩的轮次（list[list[Message]]），返回摘要文本
 Summarizer = Callable[[list[list[Message]]], Awaitable[str]]
+
+
+def _summary_error_note(e: BaseException) -> str:
+    """摘要异常 → 一行给用户看的话（超时单独说一句，别混进"失败"里）。"""
+    if isinstance(e, TimeoutError):
+        return "摘要超时 —— 本次只丢轮、没写摘要"
+    if isinstance(e, ModelCallError):
+        # 分类错误的 describe() 就是面向用户的文案（不含 provider 原文，见 core/errors）
+        return f"摘要没写成功（{e.describe()}）—— 本次只丢轮"
+    return f"摘要没写成功（{type(e).__name__}）—— 本次只丢轮"
 
 
 def _kind_of(trigger: str) -> str:
@@ -341,12 +352,25 @@ class ContextAssembler:
 
         `ratio` 只用于上报（UI 显示"在多少占比时压的"），不参与任何判定。
         """
-        seq = self._archiver.latest_seq(self._namespace) + 1
-        self._archiver.snapshot(
-            self._namespace, history, trigger=trigger, seq=seq,
-            dropped_tool_rounds=plan.dropped_tool_rounds,
-            dropped_turns=plan.dropped_turns,
-        )
+        kind = _kind_of(trigger)
+        # 归档是"被丢掉的旧轮"的**唯一副本**：写不出去就不许丢（W6-T12）。
+        # 这不是洁癖 —— 快照失败还继续丢，就等于静默销毁用户的历史。
+        try:
+            seq = self._archiver.latest_seq(self._namespace) + 1
+            self._archiver.snapshot(
+                self._namespace, history, trigger=trigger, seq=seq,
+                dropped_tool_rounds=plan.dropped_tool_rounds,
+                dropped_turns=plan.dropped_turns,
+            )
+        except OSError as e:
+            logger.warning("archive failed, skipping compression: %s", e)
+            st.turn_compress_done = True   # 本轮别再试：别每轮刷同一行
+            self._report_finished(CompressReport(
+                kind=kind, removed_messages=0, removed_tool_rounds=0,
+                freed_tokens=0, summary_used=False,
+                warning=f"归档目录写不进去（{e}）—— 历史保持原样",
+            ))
+            return history
 
         kept, cut_at = apply_compaction(history, plan)
         # 边界标记落在"最靠前的删除位置"：历史因此被分成压缩前 / 压缩后两段（W4b-T4）
@@ -361,9 +385,10 @@ class ContextAssembler:
 
         # 只对"被丢掉的整轮"做摘要：工具回合是可重读的噪音，摘要它纯属浪费 token
         summary = ""
+        summary_error: str | None = None
         if plan.dropped_turns and self._summarizer is not None:
             # 上报"开始了"：这是压缩里唯一会等几秒的步骤（需求 §5.5 明确要求有提示）
-            self._report_started(_kind_of(trigger), ratio)
+            self._report_started(kind, ratio)
             dropped_messages = [
                 history[i]
                 for start, end in plan.removed_turn_spans
@@ -373,9 +398,12 @@ class ContextAssembler:
                 summary = await self._summarizer(_group_as_turns(dropped_messages))
             except Exception as e:
                 # 摘要失败/超时 → 跳过摘要（只丢不摘），Run 不中断（§7）。
+                # 为什么不是"取消整次压缩"：历史已经落盘归档，丢轮是安全的；
+                # 而且摘要只是"更好读"，不是"能不能丢"的前提。
                 # CancelledError 是 BaseException，不会被这里吞掉 —— 取消必须传播。
                 logger.warning("summarizer failed, compressing without summary: %s", e)
                 summary = ""
+                summary_error = _summary_error_note(e)
             if summary:
                 kept = self._inject_summary(kept, summary)
 
@@ -396,11 +424,12 @@ class ContextAssembler:
             st, trigger, dropped_turns=plan.dropped_turns, kept_turns=len(turns)
         )
         self._report_finished(CompressReport(
-            kind=_kind_of(trigger),
+            kind=kind,
             removed_messages=len(plan.removed),
             removed_tool_rounds=plan.dropped_tool_rounds,
             freed_tokens=plan.freed_tokens,
             summary_used=bool(summary),
+            warning=summary_error,
         ))
         return kept
 

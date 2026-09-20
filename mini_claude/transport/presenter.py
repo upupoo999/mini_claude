@@ -137,6 +137,11 @@ def compress_line(event: ContextCompressed) -> Text:
         parts.append(f"{event.removed_tool_rounds} 个工具回合")
     if event.removed_messages:
         parts.append(f"{event.removed_messages} 条消息")
+    if event.warning and not (event.removed_messages or event.removed_tool_rounds):
+        # 没删也没摘：这次压缩被跳过了（例如归档写不出去 —— 不能丢没有备份的历史）
+        line = Text("⧉ 压缩跳过：", style="dim")
+        line.append(event.warning, style="yellow")
+        return line
     title = "手动压缩上下文" if event.kind == "manual" else "压缩上下文"
     line = Text(f"⧉ {title}：移除 ", style="dim")
     line.append(" / ".join(parts) or "部分内容", style="cyan")
@@ -144,6 +149,8 @@ def compress_line(event: ContextCompressed) -> Text:
         line.append(f"（约 -{fmt_tokens(event.freed_tokens)} tokens）", style="dim")
     if event.summary_used:
         line.append(" + 摘要", style="dim")
+    if event.warning:
+        line.append(f" · ⚠ {event.warning}", style="yellow")
     return line
 
 

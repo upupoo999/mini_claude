@@ -659,6 +659,7 @@ class _CompressEventAdapter:
             removed_tool_rounds=report.removed_tool_rounds,
             freed_tokens=report.freed_tokens,
             summary_used=report.summary_used,
+            warning=getattr(report, "warning", None),
         ))
 
 

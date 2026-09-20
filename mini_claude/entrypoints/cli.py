@@ -355,8 +355,12 @@ def run_cli() -> None:
         app = load_app_config()
         config, plan_path = build_config(args, app)
     except ConfigError as e:
-        # 配置问题是最常见的启动失败：给一句人话，不要甩堆栈
-        Console().print(f"[red]{e}[/red]")
+        # 配置问题是最常见的启动失败：给一句人话，不要甩堆栈（W6-T12）
+        Console().print(f"[red]{e.summary}[/red]")
+        Console().print(
+            "[dim]本次启动已退出（不会用默认值继续跑）。"
+            "运行 `mini-claude config` 查看完整模板与修复指引。[/dim]"
+        )
         sys.exit(1)
     repl_run_config = run_config_from_specs(app)   # REPL 每轮用（CLI 开关不参与）
     # 终端的**唯一**写入者：Presenter 的 Live 与 REPL 的 print 必须走同一个 Console

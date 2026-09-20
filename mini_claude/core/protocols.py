@@ -234,6 +234,9 @@ class CompressReport:
     removed_tool_rounds: int  # 其中属于工具回合的部分
     freed_tokens: int         # 估算释放的 token（估算，不是真值）
     summary_used: bool        # 是否真的写了摘要（摘要失败 → 只丢不摘）
+    #: 降级说明（W6-T12）：摘要失败 / 归档写不出去时给的**一行可读理由**。
+    #: 有 warning 且没删任何东西 = 这次压缩被跳过了。
+    warning: str | None = None
 
 
 class CompressReporter(Protocol):

@@ -34,7 +34,9 @@ def _hint(path: Path, reason: str, *, legacy: Path | None = None) -> str:
     msg = (
         f"配置不可用（{reason}）：{path}\n"
         f"请运行 `mini-claude config` 查看路径，或按下面的模板手工创建"
-        f"（api_key 建议 0600）：\n\n{render_config_template()}"
+        f"（api_key 建议 0600）：\n\n{render_config_template()}\n\n"
+        # 说清"接下来会怎样"：启动失败而不是拿默认值悄悄跑（W6-T12 需求 §5.10）
+        f"本次启动已退出（不会用默认值继续跑）。修好上面的问题后再启动。"
     )
     if legacy is not None and legacy.is_file():
         msg += (
@@ -76,11 +78,15 @@ def load_app_config(
     """读取 config.toml 并构造 `AppConfig`。失败抛 `ConfigError`。"""
     storage = paths or DEFAULT_PATHS
     p = Path(path) if path else storage.config_file()
+    if p.exists() and not p.is_file():
+        # 目录 / 设备文件占着位置：说"文件不存在"会把用户引向错误的方向（W6-T12）
+        raise ConfigError(_hint(p, "这个路径不是文件（是目录？）"))
     if not p.is_file():
         raise ConfigError(_hint(p, "文件不存在", legacy=storage.legacy_config_file()))
     try:
         raw = p.read_text(encoding="utf-8")
     except OSError as e:
+        # 权限 / 编码 / IO：带上原始原因（路径已在上面给过）
         raise ConfigError(_hint(p, f"读取失败：{e}")) from e
     try:
         data = tomllib.loads(raw)
