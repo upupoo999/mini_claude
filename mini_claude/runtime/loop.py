@@ -24,6 +24,7 @@ from mini_claude.core.events import (
     ModelCallStarted,
     RunCompleted,
     RunStarted,
+    TodosUpdated,
     ToolCallCompleted,
     ToolCallStarted,
 )
@@ -45,6 +46,7 @@ from mini_claude.core.protocols import (
     ToolRunner,
 )
 from mini_claude.core.run import Run, RunStatus
+from mini_claude.core.todos import TodoBoard
 from .budget import BudgetGuard
 from .hooks import HookDispatcher
 from .state import MAX_DENIALS, RunState
@@ -67,6 +69,7 @@ class AgentLoop:
         delta_sink: Callable[[Delta], None] | None = None,
         assembler: ContextProvider | None = None,
         state_factory: Callable[[], object] | None = None,
+        todo_board: TodoBoard | None = None,
     ):
         self._model = model
         self._registry = registry
@@ -87,12 +90,25 @@ class AgentLoop:
         self._state_factory = state_factory
         self._event_sink = event_sink
         self._delta_sink = delta_sink
+        # 待办投影（W6-T5）：工具写它，loop 发现 revision 变了就广播 TodosUpdated。
+        # None = 本次装配没有待办能力（嵌入用法 / 测试）→ 不广播，也不报错。
+        self._todo_board = todo_board
+        self._todos_revision = todo_board.revision if todo_board is not None else 0
         self.session: SessionView | None = None  # 最近一次运行的会话（测试/观察用）
         # 重试计数（进程内累计，`/stats` 读它）。
         # 为什么不放 RunState：它每次 run 内部创建、run 结束即丢，/stats 够不着。
         self.retry_count = 0
         # 运行级超时的可暂停期限（审批等待不计入墙钟，见 _DeadlineGuard）
         self._deadline = _DeadlineGuard()
+
+    @property
+    def todo_board(self) -> TodoBoard | None:
+        """待办投影（入口层的 `/todos` 与测试读它）。
+
+        唯一写入者是 `todo_write` 工具（同一份实例由 bootstrap 交给两边）。
+        只读属性是刻意的：换一份板子会让 loop 的广播与面板读到不同的状态。
+        """
+        return self._todo_board
 
     def add_tool(self, tool: Tool) -> None:
         """运行期注册并启用一个工具（MCP 动态接入的唯一入口）。
@@ -117,6 +133,23 @@ class AgentLoop:
     def _emit(self, event: Event) -> None:
         if self._event_sink:
             self._event_sink(event)
+
+    def _emit_todos_if_changed(self, run: Run) -> None:
+        """待办有新版本就广播一次（工具刚执行完时调用）。
+
+        为什么用**版本号**而不是工具名判断：loop 不需要知道哪个工具会写待办，
+        任何工具（含 MCP / 未来新增）只要写到同一块板子上就自动被广播 ——
+        与 `pinned`、`compress_observers` 一样，靠数据而不是靠特判。
+
+        为什么在每次工具执行后（而不是本轮工具都跑完的回填阶段）判断：
+        同轮多次 `todo_write` 必须**各发一次**事件（契约），
+        放到回填阶段两次调用只会看到同一个最终版本，第二次就被吞掉了。
+        """
+        board = self._todo_board
+        if board is None or board.revision == self._todos_revision:
+            return
+        self._todos_revision = board.revision
+        self._emit(TodosUpdated(run_id=run.run_id, todos=board.todos))
 
     def _bind_retry_reporter(self, run_id: str) -> None:
         """把「重试上报」接到本次 run 上（模型没包重试装饰器时静默跳过）。
@@ -492,6 +525,12 @@ class AgentLoop:
             run_id=run.run_id, call_id=plan.tc.id, name=plan.tc.name,
             ok=result.ok, result=result.output,
         ))
+        # 工具可能改了待办 → 有变化就广播（放在 ToolCallCompleted 之后：
+        # "待办变了"是工具结果的下游事实，消费方按这个顺序渲染才对得上）。
+        # 被拒绝 / 报错的调用不会改状态，版本号没变 → 自然不广播。
+        # 写待办的工具声明 concurrency_safe=False，所以这里走的一定是串行路径：
+        # 事件顺序 = tool_calls 顺序。
+        self._emit_todos_if_changed(run)
         return result
 
 

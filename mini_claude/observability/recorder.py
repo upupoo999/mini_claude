@@ -15,11 +15,14 @@ from mini_claude.core.events import Event
 from mini_claude.core.messages import ToolCall
 from mini_claude.core.run import RunStatus
 from mini_claude.core.events import RunStarted
+from mini_claude.core.todos import TodoItem
 
 
 def _serialize(v: Any) -> Any:
     if isinstance(v, ToolCall):
         return {"id": v.id, "name": v.name, "arguments": v.arguments}
+    if isinstance(v, TodoItem):
+        return v.to_dict()
     if isinstance(v, RunStatus):
         return v.value
     if isinstance(v, tuple):

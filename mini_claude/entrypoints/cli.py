@@ -37,7 +37,7 @@ from mini_claude.transport.presenter import MultiSink, RichPresenter
 
 from .repl import run_repl
 
-DEFAULT_TOOLS = ["read_file", "write_file", "edit_file", "run_shell", "grep_search", "list_files", "write_memory", "read_skill"]
+DEFAULT_TOOLS = ["read_file", "write_file", "edit_file", "run_shell", "grep_search", "list_files", "write_memory", "read_skill", "todo_write"]
 
 HELP = """\
 Usage: mini-claude [options] [prompt]

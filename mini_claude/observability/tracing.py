@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 _ICONS = {"run_shell": "💻", "read_file": "📖", "write_file": "✏️", "edit_file": "🔧",
-          "list_files": "📁", "grep_search": "🔍"}
+          "list_files": "📁", "grep_search": "🔍", "todo_write": "☑"}
 
 
 def _tool_icon(name: str) -> str:
@@ -35,6 +35,10 @@ def render_trajectory(events: list[dict[str, Any]]) -> str:
             ok = "✅" if e.get("ok") else "❌"
             result = (e.get("result") or "").strip().replace("\n", " ")[:60]
             lines.append(f"  [{ok}] {e.get('name')}: {result}")
+        elif t == "TodosUpdated":
+            todos = e.get("todos") or []
+            done = sum(1 for x in todos if isinstance(x, dict) and x.get("status") == "completed")
+            lines.append(f"  [☑] todos: {done}/{len(todos)} completed")
         elif t == "RunCompleted":
             lines.append(f"[run] {rid} {e.get('status')}" + (f" ({e.get('error')})" if e.get("error") else ""))
     return "\n".join(lines)

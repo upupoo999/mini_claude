@@ -18,6 +18,7 @@ from typing import Any
 
 from .messages import ToolCall
 from .run import RunStatus
+from .todos import TodoItem
 
 #: 事件流（轨迹）格式版本。事件字段本身就是对外数据格式的一部分：
 #: 新增 / 重命名 / 修改语义的字段时递增此常量。
@@ -25,7 +26,8 @@ from .run import RunStatus
 #: 再决定能否解析；不认识的版本应明确报错，而不是猜着解析。
 #: 写入位置：轨迹文件头（由 observability 的 recorder 在 W6 落盘）与 index 行。
 #: 语义：1 = 首个带版本号的格式；此前的旧文件视为无版本（v0）。
-EVENT_SCHEMA_VERSION = 1
+#: 2 = 新增 `TodosUpdated`（W6-T5）。读方能识别它就知道"可能有待办事件"。
+EVENT_SCHEMA_VERSION = 2
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,3 +94,16 @@ class RunCompleted(Event):
     """Run 结束（completed / failed / aborted 都走这里，status 记录具体结局）。"""
     status: RunStatus
     error: str | None = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class TodosUpdated(Event):
+    """待办列表被更新（W6-T5）。
+
+    谁发：loop —— 工具写完待办后，发现投影（`TodoBoard.revision`）变了就广播一次。
+    同轮多次 `todo_write` **各发一次**（消费方以最后一次为准），所以事件顺序 = 调用顺序。
+
+    为什么带上全量列表而不是增量 diff：待办是"当前状态"不是"操作日志"，
+    全量让消费方（面板 / 落盘回放 / eval）不需要重放历史就能渲染。
+    """
+    todos: tuple[TodoItem, ...]

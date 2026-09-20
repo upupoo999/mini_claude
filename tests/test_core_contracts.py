@@ -298,7 +298,8 @@ class TestEventSchemaVersion(unittest.TestCase):
 
     def test_current_version(self):
         # 改动事件字段格式时，这个断言会先失败 → 提醒同步递增版本号并更新文档
-        self.assertEqual(EVENT_SCHEMA_VERSION, 1)
+        # 2 = 新增 TodosUpdated（W6-T5）；版本头落盘与兼容读在 W6-T11
+        self.assertEqual(EVENT_SCHEMA_VERSION, 2)
 
 
 class TestDenialTrackerProtocol(unittest.TestCase):

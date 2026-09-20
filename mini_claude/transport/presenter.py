@@ -19,6 +19,7 @@ from rich.text import Text
 from mini_claude.core.protocols import Delta
 from mini_claude.core.run import RunStatus
 from mini_claude.core.errors import CATEGORY_LABELS
+from mini_claude.core.todos import TODO_TOOL_NAME, TodoFormatError, parse_todos
 from mini_claude.transport.screen import Screen
 from mini_claude.core.events import (
     Event,
@@ -36,12 +37,14 @@ _ICONS = {
     "run_shell": "💻", "read_file": "📖", "write_file": "✏️", "edit_file": "🔧",
     "list_files": "📁", "grep_search": "🔍",
     "read_skill": "🎓", "write_memory": "🧠",
+    TODO_TOOL_NAME: "☑",
 }
 _FRIENDLY = {
     "run_shell": "Bash", "read_file": "Read", "write_file": "Write",
     "edit_file": "Edit", "grep_search": "Grep", "list_files": "List",
     "read_skill": "Skill",
     "write_memory": "Memory",
+    TODO_TOOL_NAME: "Todo",
 }
 
 
@@ -54,11 +57,32 @@ def _friendly_name(name: str) -> str:
 
 def _brief(args: dict) -> str:
     """从参数提取简短标识，如 Read (a.py) / Bash (pytest -q) / Skill (docx)。"""
+    if "todos" in args:
+        return _todo_brief(args)
     for key in ("file_path", "command", "pattern", "path", "name", "task", "query"):
         if key in args:
             v = str(args[key])
             return f" ({v[:60]}{'...' if len(v) > 60 else ''})"
     return ""
+
+
+def _todo_brief(args: dict) -> str:
+    """todo_write 的标识：进度摘要 `(2/4)`。
+
+    只用**参数**里的信息 —— 工具行在调用发起时就画了，那一刻还没有结果。
+    参数不合法就不猜（真实进度以工具结果为准，失败会另外显示错误）。
+    """
+    items = args.get("todos")
+    if not isinstance(items, list):
+        return ""
+    if not items:
+        return " (cleared)"
+    try:
+        todos = parse_todos(items)
+    except TodoFormatError:
+        return ""
+    done = sum(1 for t in todos if t.status == "completed")
+    return f" ({done}/{len(todos)})"
 
 
 def _preview(result: str, max_lines: int = 10, max_chars: int = 300) -> str:

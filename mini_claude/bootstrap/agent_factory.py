@@ -17,6 +17,7 @@ from mini_claude.context.memory import MemorySource, append_memory
 from mini_claude.context.state import CompressionState
 from mini_claude.context.summarizer import LLMSummarizer
 from mini_claude.core.protocols import ApprovalHandler, Delta, ModelProvider
+from mini_claude.core.todos import TodoBoard
 from mini_claude.models.openai import OpenAIModelProvider
 from mini_claude.models.retry import RetryingModelProvider
 from mini_claude.runtime.hooks import BaseHook, HookDispatcher
@@ -108,7 +109,12 @@ def create_agent(
 
     # 工具
     registry = ToolRegistry()
-    register_builtin_tools(registry, bash_env, memory_writer=append_memory)
+    # 待办投影（W6-T5）：工具往它写、loop 靠它发现变化并广播、面板读它。
+    # 同一份实例交给两边 —— 这是"同一份状态"的接线点。
+    todo_board = TodoBoard()
+    register_builtin_tools(
+        registry, bash_env, memory_writer=append_memory, todo_board=todo_board
+    )
     skill_library = SkillLibrary(skills_dirs)
     registry.register(make_read_skill_tool(skill_library))  # Skill：内容按需
 
@@ -160,6 +166,7 @@ def create_agent(
         state_factory=CompressionState,
         hooks=HookDispatcher(hooks),
         delta_sink=delta_sink,
+        todo_board=todo_board,
     )
     if mcp_servers:
         loop.mcp_manager = MCPManager(mcp_servers)  # 骨架：连接在 attach_mcp_tools 时做

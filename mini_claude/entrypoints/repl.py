@@ -19,6 +19,7 @@ from mini_claude.core.errors import ModelCallError
 from mini_claude.core.messages import SystemMessage, UserMessage
 from mini_claude.config.run import RunConfig
 from mini_claude.transport.approval import terminal_interrupt
+from mini_claude.core.todos import last_todos_in
 from mini_claude.entrypoints.plan import PlanState
 from mini_claude.core.run import Run
 from mini_claude.runtime.loop import RunAborted
@@ -44,6 +45,19 @@ from mini_claude.entrypoints.ui import (
     render_banner,
     stdin_is_tty as _stdin_is_tty,
 )
+
+
+def sync_todo_board(loop, session) -> None:
+    """换会话 / 回滚归档之后，把待办面板对齐到该会话的历史。
+
+    面板是**投影**（真相在历史的 `todo_write` 结果里，见 `core/todos.py`）。
+    不重建的话，`/resume` 切到另一个会话时会继续显示上一个会话的待办 ——
+    比空着更糟（用户会以为那是当前会话的状态）。
+    """
+    board = getattr(loop, "todo_board", None)
+    if board is None or session is None:
+        return
+    board.rebuild(last_todos_in(session.history))
 
 
 class _InterruptWatcher:
@@ -110,6 +124,7 @@ async def run_repl(
             session.restore(data.messages)
             if session.history and isinstance(session.history[0], SystemMessage):
                 session.history[0] = SystemMessage(content=system_prompt)
+            sync_todo_board(loop, session)
             turns = sum(1 for m in data.messages if isinstance(m, UserMessage))
             _console.print(f"[dim]Resumed session '{session_id}' ({turns} 轮)[/dim]")
         elif data is not None:
@@ -190,6 +205,7 @@ async def run_repl(
             picked = cmd_resume(line, system_prompt)
             if picked is not None:
                 session_id, session = picked
+                sync_todo_board(loop, session)
             continue
 
         # ── 其他 / 命令（help/mcp/skill/stats/undo/compact/history/restore/verbose）──

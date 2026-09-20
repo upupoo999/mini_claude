@@ -21,6 +21,7 @@ from rich.table import Table
 from rich.text import Text
 
 from mini_claude.core.messages import SystemMessage, UserMessage
+from mini_claude.core.todos import last_todos_in, render_panel, summarize
 from mini_claude.session.manager import SessionManager
 from mini_claude.session.store import list_sessions, load_session_data
 from mini_claude.transport.presenter import RichPresenter
@@ -28,8 +29,8 @@ from mini_claude.entrypoints.ui import _console, fmt_ts, load_failure_reason
 
 COMMANDS = [
     "/help", "/compact", "/history", "/restore", "/undo", "/stats", "/status",
-    "/resume", "/mcp", "/skill", "/verbose", "/mode", "/plan", "/execute",
-    "/revise", "/cancel", "/plan-path", "/exit", "exit",
+    "/resume", "/mcp", "/skill", "/todos", "/verbose", "/mode", "/plan",
+    "/execute", "/revise", "/cancel", "/plan-path", "/exit", "exit",
 ]
 
 
@@ -61,6 +62,8 @@ def print_help() -> None:
             ("/skill [name]", "查看可用技能；/skill <name> 看 SKILL.md 全文"),
         ]),
         ("Plan", [
+            ("/todos", "查看当前待办（模型用 todo_write 记的进度）"),
+            ("/todos clear", "清空待办面板（只影响显示，不动模型上下文）"),
             ("/plan <任务>", "进入 plan 模式：只读探索 + 写计划文件"),
             ("/execute", "执行已批准的计划"),
             ("/revise <反馈>", "按反馈修订计划"),
@@ -161,11 +164,17 @@ async def handle_repl_command(loop, session, line: str) -> bool:
             _console.print(f"[red]archive {seq} not found (see /history)[/red]")
             return True
         session.replace(msgs)
+        # 历史被整体替换 → 待办面板也要跟着回到那个时点（否则显示的是"未来"的状态）
+        board = getattr(loop, "todo_board", None)
+        if board is not None:
+            board.rebuild(last_todos_in(msgs))
         # 历史被整体替换：压缩状态由 revision 机制自动重置（W4-T4），
         # 但落盘的 usage 基线要显式丢掉，否则下次 /resume 会拿旧测量点当基线。
         session.meta.pop("last_usage", None)
         _console.print(f"[green]restored to archive {seq} ({len(msgs)} messages)[/green]")
         return True
+    if line == "/todos" or line.startswith("/todos "):
+        return cmd_todos(loop, line)
     if line == "/mcp" or line.startswith("/mcp "):
         return cmd_mcp(loop, line)
     if line == "/undo" or line.startswith("/undo "):
@@ -322,6 +331,34 @@ def cmd_resume(line: str, system_prompt: str):
     turns = sum(1 for m in data.messages if isinstance(m, UserMessage))
     _console.print(f"[green]✓ 已进入会话 {sid} ({turns} 轮)[/green]")
     return (sid, new_session)
+
+
+def cmd_todos(loop, line: str) -> bool:
+    """ /todos [clear] —— 查看 / 清空待办面板。
+
+    `clear` 只清**显示**：待办的真相在会话历史里（模型自己看到的状态没变），
+    所以清完模型也不会"重新规划"——想让它重来就对它说清楚。
+    """
+    board = getattr(loop, "todo_board", None)
+    if board is None:
+        _console.print("[yellow]todos not available[/yellow]")
+        return True
+    if line.split()[1:2] == ["clear"]:
+        if board.clear():
+            _console.print("[dim]待办面板已清空（模型上下文里的记录不动）[/dim]")
+        else:
+            _console.print("[dim]没有待办可清[/dim]")
+        return True
+    todos = board.todos
+    if not todos:
+        _console.print("[dim]no todos yet[/dim]")
+        _console.print("[dim]  任务有 3 步以上时，模型会用 todo_write 记进度[/dim]")
+        return True
+    _console.print(f"[bold cyan]Todos[/bold cyan]  [dim]{summarize(todos)}[/dim]")
+    for row in render_panel(todos, max_lines=None):   # 用户显式要看 → 不截断
+        # 用 Text：`[x] / [ ]` 会被 Rich 当 markup 吞掉（实测打印出来只剩空格）
+        _console.print(Text(f"  {row}"))
+    return True
 
 
 def cmd_mcp(loop, line: str) -> bool:
