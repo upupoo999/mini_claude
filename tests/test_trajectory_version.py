@@ -168,13 +168,15 @@ class TestTraceCli(unittest.TestCase):
     def test_refuses_future_version(self):
         tmp = tempfile.mkdtemp()
         rec = JsonlRecorder(runs_dir=tmp)
-        path = Path(tmp) / "2026-09-20" / "rf.jsonl"
-        path.parent.mkdir(parents=True)
+        rec._index(RunStarted(run_id="rf", task="t", cwd="/tmp"))
+        # 轨迹按**事件当天**分目录（recorder 用 event.timestamp 算）——
+        # 这里别写死日期，跨天就找不到文件（2026-09-21 踩过）。走 recorder 自己的定位。
+        path = rec.path_for("rf")
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({
             "type": "header", "schema_version": EVENT_SCHEMA_VERSION + 1,
             "cli_version": "9.9.9", "created": 1.0,
         }) + "\n", encoding="utf-8")
-        rec._index(RunStarted(run_id="rf", task="t", cwd="/tmp"))
         code, printed = self._cli(["mini-claude", "--trace", "rf"], rec)
         self.assertEqual(code, 1)
         self.assertIn("请升级", str(printed.call_args))
