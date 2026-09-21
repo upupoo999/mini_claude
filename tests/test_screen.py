@@ -407,6 +407,51 @@ class TestPresenterRendering(unittest.TestCase):
         self.assertTrue(term.lines_with("✓"), "完成行要带成功标记")
         self.assertTrue(term.lines_with("■ completed"), term.visible)
 
+    def test_工具执行期间有等待提示(self):
+        """工具跑起来也要有反馈：完成行之前那段（可能好几分钟）不能是静止的屏幕。"""
+        from mini_claude.core.events import ToolCallCompleted, ToolCallStarted
+
+        term, p = self._presenter()
+        p(ToolCallStarted(run_id="r1", call_id="c1", name="run_shell",
+                          args={"command": "pytest"}))
+        rows = term.lines_with("执行中…")
+        self.assertEqual(len(rows), 1, "屏幕上应当正好有一行提示")
+        self.assertIn("Bash", rows[0])
+
+        p(ToolCallCompleted(run_id="r1", call_id="c1", name="run_shell", ok=True,
+                            result="ok"))
+        self.assertEqual([ln for ln in term.visible if "执行中" in ln], [],
+                         "工具跑完提示行必须被擦干净")
+        self.assertIsNone(p._screen.busy)
+
+    def test_并行工具要全部跑完才清提示(self):
+        """loop 对 concurrency_safe 工具用 gather：先完成的那个不能把提示行一起带走。"""
+        from mini_claude.core.events import ToolCallCompleted, ToolCallStarted
+
+        _, p = self._presenter()
+        p(ToolCallStarted(run_id="r1", call_id="c1", name="run_shell", args={"command": "x"}))
+        p(ToolCallStarted(run_id="r1", call_id="c2", name="read_file", args={"file_path": "a.py"}))
+        p(ToolCallCompleted(run_id="r1", call_id="c1", name="run_shell", ok=True, result="ok"))
+        self.assertIsNotNone(p._screen.busy, "还有一个工具在跑，提示不该消失")
+        self.assertIn("Read", p._screen.busy)
+
+        p(ToolCallCompleted(run_id="r1", call_id="c2", name="read_file", ok=True, result="ok"))
+        self.assertIsNone(p._screen.busy)
+
+    def test_工具中途被中断不留提示(self):
+        """ESC / 运行超时会在工具跑一半时收尾：没有完成事件来销账，也不能留残影。"""
+        from mini_claude.core.events import RunCompleted, ToolCallStarted
+        from mini_claude.core.run import RunStatus
+
+        term, p = self._presenter()
+        p(ToolCallStarted(run_id="r1", call_id="c1", name="run_shell",
+                          args={"command": "sleep 99"}))
+        p(RunCompleted(run_id="r1", status=RunStatus.ABORTED))
+
+        self.assertIsNone(p._screen.busy)
+        self.assertEqual(p._running, {}, "中断后不该留着跑了一半的账")
+        self.assertEqual([ln for ln in term.visible if "执行中" in ln], [])
+
     def test_含方括号的结果原样渲染(self):
         """结果里的 `[ ]` 不能被 Rich 当 markup 吃掉，更不能抛 MarkupError。"""
         from mini_claude.core.events import ToolCallCompleted, ToolCallStarted

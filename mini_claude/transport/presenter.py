@@ -196,6 +196,8 @@ class RichPresenter:
         self._starts: dict[str, float] = {}
         # call_id → 参数标识（完成行能对上发起；事件不带 args，避免事件膨胀）
         self._briefs: dict[str, str] = {}
+        # call_id → 执行中的提示文案（并行工具同时跑时才需要；见 ToolCallStarted）
+        self._running: dict[str, str] = {}
 
     @property
     def _console(self) -> Console:
@@ -252,7 +254,16 @@ class RichPresenter:
             friendly = _friendly_name(event.name)
             label = f"{icon} {friendly}{_brief(event.args)}"
             self._screen.print(f"  [bold yellow]{label}[/bold yellow]")
+            # 工具执行期同样是"没输出但在做事"的静默期（一个 run_shell 可以跑几分钟）。
+            # 提示行与工具卡片分工：卡片进回滚区当记录，提示行原地刷新报"还在跑、跑了多久"。
+            # 并行工具（concurrency_safe，loop 用 gather）用表记账：谁跑完都可能不是全部跑完。
+            self._running[event.call_id] = f"{friendly} 执行中…"
+            self._screen.set_busy(self._running[event.call_id])
         elif isinstance(event, ToolCallCompleted):
+            # 先收提示行再打完成行：不然完成行会印在提示行下面（观感错位）。
+            # 还有工具在跑就换成它的文案；都跑完才清（清完必须不留痕）。
+            self._running.pop(event.call_id, None)
+            self._screen.set_busy(next(reversed(self._running.values())) if self._running else None)
             icon = _ICONS.get(event.name, "🔨")
             friendly = _friendly_name(event.name)
             brief = self._briefs.pop(event.call_id, "")
@@ -277,6 +288,7 @@ class RichPresenter:
             self._screen.set_todos(event.todos)
         elif isinstance(event, RunCompleted):
             self._screen.set_busy(None)   # 任何收尾路径都不留残影
+            self._running.clear()         # 中断在工具中途：不会有完成事件来销账
             self._stop_stream()
             # 面板只活在 Run 期间：Run 一结束就该把终端让回 prompt_toolkit
             # （否则那个 Live 会一直挂在那儿，和下一轮的输入行抢屏幕）。
