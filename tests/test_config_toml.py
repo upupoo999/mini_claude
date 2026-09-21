@@ -10,6 +10,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
+from mini_claude.config.agent import DEFAULT_MODEL_TIMEOUT_S
 from mini_claude.config.loader import (
     ConfigError,
     load_app_config,
@@ -106,6 +107,19 @@ class TestParseAppConfig(unittest.TestCase):
     def test_timeout_zero_表示不限(self):
         app = parse_app_config(minimal(agent={"timeout_s": 0}))
         self.assertIsNone(app.agent.timeout_s)
+
+    def test_provider_timeout_s(self):
+        """provider 的 HTTP 超时可配；`0` = 不接管（回落到 SDK 默认）。"""
+        self.assertEqual(parse_app_config(minimal()).model.timeout_s,
+                         DEFAULT_MODEL_TIMEOUT_S)
+        self.assertEqual(parse_app_config(minimal(provider={"timeout_s": 30})).model.timeout_s,
+                         30.0)
+        self.assertIsNone(parse_app_config(minimal(provider={"timeout_s": 0})).model.timeout_s)
+
+    def test_provider_timeout_s_不进请求参数(self):
+        """它是适配器的客户端参数，不能被当成 chat completions 的透传参数发出去。"""
+        app = parse_app_config(minimal(provider={"timeout_s": 30}))
+        self.assertNotIn("timeout_s", app.model.extra)
 
     def test_context_段(self):
         app = parse_app_config(minimal(context={"window": 32768, "threshold": 0.5,

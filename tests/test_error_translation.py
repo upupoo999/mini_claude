@@ -191,6 +191,39 @@ class TestPassthrough(unittest.TestCase):
         self.assertNotIn("sk-secret", e.describe())
 
 
+class TestClientTimeout(unittest.TestCase):
+    """客户端超时与重试的接线（2026-09-21）。
+
+    背景：裸传给 SDK 会吃 `read=600s` + 内置 2 次重试 —— 一次挂起静默 10 分钟，
+    事件与账本都不写一行，用户只看到"卡住了"。这里钉住三件事：
+    1. 默认 120s（read/write/pool），connect 单独收紧到 10s；
+    2. `timeout_s=None` 时**不传** timeout（回到 SDK 默认），而不是传 `None`（那会变成永不超时）；
+    3. `max_retries=0`：重试归 `models/retry.py`（它带事件、有预算）。
+    """
+
+    def _provider(self, **kw):
+        return OpenAIModelProvider(
+            ModelConfig(name="fake", api_key="test", base_url="http://127.0.0.1:9/v1", **kw)
+        )
+
+    def test_默认超时是_120s_连接_10s(self):
+        t = self._provider()._client.timeout
+        self.assertEqual((t.connect, t.read, t.write, t.pool), (10.0, 120.0, 120.0, 120.0))
+
+    def test_可配置(self):
+        t = self._provider(timeout_s=30)._client.timeout
+        self.assertEqual((t.connect, t.read), (10.0, 30.0))
+
+    def test_None_表示不接管(self):
+        """不接管 = 吃 SDK 默认（read 600s），不是"永不超时"。"""
+        t = self._provider(timeout_s=None)._client.timeout
+        self.assertEqual(t.read, 600)
+
+    def test_内置重试关闭(self):
+        """SDK 自带重试会造成不可观测的静默等待，重试权必须在 W5。"""
+        self.assertEqual(self._provider()._client.max_retries, 0)
+
+
 class TestAdapterGuard(unittest.IsolatedAsyncioTestCase):
     """适配器出口守卫：create() 与"迭代中途断流"两条路径都要翻译。"""
 

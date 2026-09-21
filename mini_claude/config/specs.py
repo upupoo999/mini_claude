@@ -26,7 +26,11 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from mini_claude.config.agent import RESERVED_EXTRA_KEYS, ModelConfig
+from mini_claude.config.agent import (
+    DEFAULT_MODEL_TIMEOUT_S,
+    RESERVED_EXTRA_KEYS,
+    ModelConfig,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -52,7 +56,7 @@ TOP_LEVEL_KEYS = frozenset(
 )
 
 #: provider 段里由程序解释的键：不透传给请求
-PROVIDER_HANDLED_KEYS = frozenset({"name", "base_url", "api_key"})
+PROVIDER_HANDLED_KEYS = frozenset({"name", "base_url", "api_key", "timeout_s"})
 
 #: provider 段里出现即报错的键：这些是请求/配置的结构本身，由程序拼装，
 #: 用户填进去会覆盖程序算好的请求参数
@@ -190,6 +194,11 @@ def _parse_provider(
             "（这些由程序拼装请求时使用）"
         )
 
+    timeout_s = _provider_timeout(
+        section.get("timeout_s", DEFAULT_MODEL_TIMEOUT_S), source,
+        label=f"[model_providers.{provider_id}].timeout_s",
+    )
+
     # 其余键**原样透传**：不同 provider 的参数（temperature / max_tokens /
     # reasoning_effort / top_p …）程序不做解释
     extra = {
@@ -198,6 +207,7 @@ def _parse_provider(
     return ModelConfig(
         name=model_name, api_key=api_key.strip(),
         base_url=base_url.strip() if base_url else None, extra=extra,
+        timeout_s=timeout_s,
     )
 
 
@@ -344,6 +354,26 @@ def _timeout(value: Any, default: float | None, source: str) -> float | None:
     return float(value)
 
 
+def _provider_timeout(value: Any, source: str, *, label: str) -> float | None:
+    """provider 的 `timeout_s`：正数 = 秒；0 = 不传（回落到 SDK 默认）；非法 → 告警用默认。
+
+    与 `agent.timeout_s` 的 0 语义**不同**：这里是"这一次 HTTP 请求等多久"，
+    `0` 表示不接管 —— 适配器不传 `timeout=`，于是吃 openai SDK 的默认值
+    （`read=600s`）。想要"永不超时"得填一个很大的秒数。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        _warn(source, f"{label} 应为数字（秒，0 = 用 SDK 默认），用默认 {DEFAULT_MODEL_TIMEOUT_S:g}")
+        return DEFAULT_MODEL_TIMEOUT_S
+    if value == 0:
+        return None
+    if value < 0:
+        _warn(source, f"{label} 不能为负，用默认 {DEFAULT_MODEL_TIMEOUT_S:g}")
+        return DEFAULT_MODEL_TIMEOUT_S
+    return float(value)
+
+
 def render_config_template() -> str:
     """带注释的配置模板（纯字符串常量）。
 
@@ -362,6 +392,7 @@ model_provider = "openai"       # 必填：用下面哪一段 provider
 name = "OpenAI"                              # provider 显示名（可选，不参与请求）
 base_url = "https://api.openai.com/v1"       # 可选；省略 → SDK 默认
 api_key = "sk-..."                           # 必填（敏感，别提交到 git）
+timeout_s = 120                              # 单次 HTTP 请求超时（秒）；0 = 不接管，用 SDK 默认（read 600s）
 
 # 未识别的键**原样透传**给 chat completions 请求：
 # 不同 provider 的参数不同（temperature / max_tokens / top_p / reasoning_effort …），

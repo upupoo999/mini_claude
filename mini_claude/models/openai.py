@@ -20,6 +20,7 @@ from openai import (
     APITimeoutError,
     AsyncOpenAI,
     OpenAIError,
+    Timeout,
 )
 
 from mini_claude.config.agent import ModelConfig
@@ -39,6 +40,9 @@ from mini_claude.core.messages import (
     UserMessage,
 )
 from mini_claude.core.protocols import Delta, ModelProvider, ModelResponse, Tool, Usage
+
+#: 连接阶段的超时（秒）：TCP/TLS 连不上就是连不上，用不着跟着 read 一起等两分钟。
+_CONNECT_TIMEOUT_S = 10.0
 
 try:                                    # openai 3.x 自带的传输层（内嵌的 httpx）
     import httpx2 as _http
@@ -291,7 +295,27 @@ class OpenAIModelProvider:
         self._client = AsyncOpenAI(
             base_url=config.base_url,
             api_key=config.api_key,
+            max_retries=0,          # 重试权归 models/retry.py：SDK 自己的重试不带事件、不可观测
+            **self._timeout_kwargs(config.timeout_s),
         )
+
+    @staticmethod
+    def _timeout_kwargs(timeout_s: float | None) -> dict[str, Any]:
+        """HTTP 超时：不给就**不传**（吃 SDK 默认 read=600s），给了就管住 read/write/pool。
+
+        为什么要显式管：SDK 默认允许单次请求静默 10 分钟，而账本 / 事件只在调用*返回*时
+        才写一行 —— 用户看到的是"卡住了、什么都不知道"（2026-09-21 实测）。收紧之后，
+        挂起会在 `timeout_s` 秒变成 `APITimeoutError` → 翻译成可重试的网络错误，
+        由 `models/retry.py` 带着事件退避重试。
+        """
+        if timeout_s is None:
+            return {}
+        return {"timeout": Timeout(
+            connect=min(_CONNECT_TIMEOUT_S, timeout_s),
+            read=timeout_s,
+            write=timeout_s,
+            pool=timeout_s,
+        )}
 
     async def complete(
         self,
