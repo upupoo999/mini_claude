@@ -885,5 +885,90 @@ class TestBoundaryMarker(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(idx, [1], "新标记在新的删除位置（system 前缀之后）")
 
 
+class TestCancelDuringSummary(unittest.IsolatedAsyncioTestCase):
+    """中断 × 压缩摘要（W6 §6 唯一没覆盖的组合）。
+
+    ESC = 取消那一跳（`CancelledError`），而压缩里唯一会等几秒的正是摘要。
+    `_do_compress` 的原子性口径是固定的三步：**先落盘 → 再 await 摘要 → 最后一步才改内存**。
+    所以取消发生在摘要期间时，必须满足：
+
+    - 历史**逐字不变**（没有半压缩状态）、压缩计数未提交；
+    - `CancelledError` 照常向上传播 —— 不能被"摘要失败 → 只丢不摘"那条 except 吞掉；
+    - 只多留一份**全量**归档快照（压缩前的完整备份，留着无害）。
+
+    外加一条反面：取消不能留下死状态 —— 同一轮里再压一次要能正常压完。
+    """
+
+    def make(self, tmp, summarizer):
+        return ContextAssembler(
+            config=cfg(max_context_window=32000, compress_turns=999,
+                       compress_force_turns=999),
+            archiver=CompactArchiver(paths=tmp_paths(tmp)),
+            summarizer=summarizer,
+        )
+
+    def history_ready_to_compress(self) -> tuple[list[Message], CompressionState]:
+        """20 轮纯文本 + 过水位：L2(b) 要丢旧轮 → 必须走摘要。"""
+        msgs = make_turns(20)
+        st = CompressionState()
+        st.note_usage(29000, mark=len(msgs), revision=0)
+        return msgs, st
+
+    async def test_摘要期间取消_历史与计数都不动(self):
+        tmp = tempfile.mkdtemp()
+        started = asyncio.Event()
+
+        async def hanging_summarizer(chunks):
+            started.set()
+            await asyncio.sleep(3600)
+
+        asm = self.make(tmp, hanging_summarizer)
+        msgs, st = self.history_ready_to_compress()
+        before = list(msgs)
+
+        task = asyncio.ensure_future(asm.assemble(msgs, state=st, revision=0))
+        await asyncio.wait_for(started.wait(), timeout=5)   # 已经进到摘要里
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        self.assertEqual(msgs, before, "历史逐字不变")
+        self.assertFalse(st.turn_compress_done, "计数未提交 → 本轮还能再压")
+        self.assertTrue(st.is_baseline_valid(revision=0), "基线没被动过")
+        archives = asm.archiver.list_archives("session")
+        self.assertEqual(len(archives), 1, "快照先落盘（这是唯一的副作用）")
+        self.assertEqual(archives[0]["turns_count"], 20, "快照是全量的，不是半压缩状态")
+
+    async def test_取消后同一轮还能重新压缩(self):
+        """取消不留死状态：同一条历史再压一次要能正常压完。"""
+        tmp = tempfile.mkdtemp()
+        started = asyncio.Event()
+        calls = {"n": 0}
+
+        async def flaky_summarizer(chunks):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                started.set()
+                await asyncio.sleep(3600)
+            return "旧轮的摘要"
+
+        asm = self.make(tmp, flaky_summarizer)
+        msgs, st = self.history_ready_to_compress()
+        n_before = len(msgs)
+
+        task = asyncio.ensure_future(asm.assemble(msgs, state=st, revision=0))
+        await asyncio.wait_for(started.wait(), timeout=5)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+
+        await asm.assemble(msgs, state=st, revision=0)      # 重试
+        self.assertLess(len(msgs), n_before, "这次真的压下去了")
+        self.assertTrue(st.turn_compress_done)
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(len(asm.archiver.list_archives("session")), 2,
+                         "两次各归档一次（第一次那份是全量备份）")
+
+
 if __name__ == "__main__":
     unittest.main()
