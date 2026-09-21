@@ -404,25 +404,25 @@ class TestCliWiring(unittest.IsolatedAsyncioTestCase):
         return Namespace(**base)
 
     def test_context_段进入_RunConfig(self):
-        from mini_claude.entrypoints.cli import run_config_from_specs
+        from mini_claude.config.run import run_config_from_app
 
-        cfg = run_config_from_specs(self._app(context={"window": 32768, "threshold": 0.5,
-                                                       "keep_recent": 4, "cooldown": 1}))
+        cfg = run_config_from_app(self._app(context={"window": 32768, "threshold": 0.5,
+                                                     "keep_recent": 4, "cooldown": 1}))
         self.assertEqual(cfg.max_context_window, 32768)
         self.assertEqual(cfg.compress_threshold, 0.5)
         self.assertEqual(cfg.keep_recent_turns, 4)
         self.assertEqual(cfg.compress_cooldown, 1)
 
     def test_agent_段进入_RunConfig(self):
-        from mini_claude.entrypoints.cli import run_config_from_specs
+        from mini_claude.config.run import run_config_from_app
 
-        cfg = run_config_from_specs(self._app(agent={"max_turns": 7, "timeout_s": 42}))
+        cfg = run_config_from_app(self._app(agent={"max_turns": 7, "timeout_s": 42}))
         self.assertEqual((cfg.max_turns, cfg.timeout_s), (7, 42.0))
 
     def test_retry_段进入_RunConfig(self):
-        from mini_claude.entrypoints.cli import run_config_from_specs
+        from mini_claude.config.run import run_config_from_app
 
-        cfg = run_config_from_specs(self._app(retry={"attempts": 3, "max_elapsed_s": 9}))
+        cfg = run_config_from_app(self._app(retry={"attempts": 3, "max_elapsed_s": 9}))
         self.assertEqual((cfg.retry_attempts, cfg.retry_max_elapsed_s), (3, 9.0))
 
     def test_cli_覆盖配置(self):
@@ -434,9 +434,9 @@ class TestCliWiring(unittest.IsolatedAsyncioTestCase):
 
     def test_配置_用于_REPL_时不含_CLI_开关(self):
         """启动 REPL 时顺手带的 --max-turns 不该约束整个会话。"""
-        from mini_claude.entrypoints.cli import run_config_from_specs
+        from mini_claude.config.run import run_config_from_app
 
-        cfg = run_config_from_specs(self._app(agent={"max_turns": 7}))
+        cfg = run_config_from_app(self._app(agent={"max_turns": 7}))
         self.assertEqual(cfg.max_turns, 7)
 
     def test_agent_段进入_AgentConfig(self):

@@ -5,7 +5,14 @@ from pathlib import Path
 
 from mini_claude.eval.metrics import summarize
 from mini_claude.eval.runner import TaskResult, run_task
-from mini_claude.eval.scenarios import TaskInfo, discover_tasks, task_prompt, test_command
+from mini_claude.eval.runner import eval_run_config
+from mini_claude.eval.scenarios import (
+    TaskInfo,
+    discover_tasks,
+    select_tasks,
+    task_prompt,
+    test_command,
+)
 from mini_claude.models.mock import MockModel
 
 
@@ -77,6 +84,79 @@ class TestRunner(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(r.passed, r.error)
             self.assertGreater(r.tokens, 0)
             self.assertGreater(r.seconds, 0)
+
+
+class TestSelectTasks(unittest.TestCase):
+    """`--tasks` 过滤 + `--sample` 截断的顺序（重跑失败题依赖它）。"""
+
+    @staticmethod
+    def _tasks(*names: str) -> list[TaskInfo]:
+        return [TaskInfo(lang="python", name=n, task_dir=Path("/bench") / n) for n in names]
+
+    def test_按名字过滤且保持原顺序(self):
+        picked = select_tasks(self._tasks("a", "b", "c"), names=["c", "a"])
+        self.assertEqual([t.name for t in picked], ["a", "c"])
+
+    def test_先过滤再采样(self):
+        picked = select_tasks(self._tasks("a", "b", "c"), names=["c"], sample=1)
+        self.assertEqual([t.name for t in picked], ["c"])
+
+    def test_未指定名字时按采样截断(self):
+        picked = select_tasks(self._tasks("a", "b", "c"), sample=2)
+        self.assertEqual([t.name for t in picked], ["a", "b"])
+
+    def test_名字不存在时返回空(self):
+        self.assertEqual(select_tasks(self._tasks("a"), names=["nope"]), [])
+
+
+class TestEvalRunConfig(unittest.TestCase):
+    """评测必须和交互共用配置口径（回归：评测曾是 `RunConfig` 裸建，`[retry]` 静默失效）。"""
+
+    @staticmethod
+    def _app():
+        from mini_claude.config.specs import parse_app_config
+        return parse_app_config({
+            "model": "m", "model_provider": "p",
+            "model_providers": {"p": {"api_key": "sk-test"}},
+            "retry": {"attempts": 3, "max_elapsed_s": 300},
+        })
+
+    def test_读配置里的重试预算(self):
+        cfg = eval_run_config(self._app(), max_turns=7)
+        self.assertEqual((cfg.retry_attempts, cfg.retry_max_elapsed_s), (3, 300.0))
+        self.assertEqual(cfg.max_turns, 7)   # max_turns 由评测自己的参数决定
+
+    def test_无配置时退回默认值(self):
+        from mini_claude.config.run import RunConfig
+        self.assertEqual(eval_run_config(None, max_turns=7), RunConfig(max_turns=7))
+
+
+class TestRunTaskWiring(unittest.IsolatedAsyncioTestCase):
+    async def test_run_task_把配置传进装配(self):
+        from unittest.mock import patch
+        from mini_claude.config.specs import parse_app_config
+
+        app = parse_app_config({
+            "model": "m", "model_provider": "p",
+            "model_providers": {"p": {"api_key": "sk-test"}},
+            "retry": {"attempts": 3, "max_elapsed_s": 300},
+        })
+        captured: dict = {}
+
+        class _FakeLoop:
+            async def run(self, *args, **kwargs):
+                return None
+
+        def _fake_create_agent(**kwargs):
+            captured.update(kwargs)
+            return _FakeLoop()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            task = discover_tasks(_make_fake_bench(tmp))[0]
+            with patch("mini_claude.eval.runner.load_app_config", return_value=app), \
+                 patch("mini_claude.eval.runner.create_agent", _fake_create_agent):
+                await run_task(task, work_root=tmp)
+        self.assertEqual(captured["run_config"].retry_max_elapsed_s, 300.0)
 
 
 class TestMetrics(unittest.TestCase):

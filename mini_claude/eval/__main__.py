@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 from mini_claude.eval.runner import run_task
-from mini_claude.eval.scenarios import discover_tasks
+from mini_claude.eval.scenarios import discover_tasks, select_tasks
 from mini_claude.eval.metrics import summarize
 from mini_claude.config.loader import model_name_or_default
 
@@ -25,13 +25,22 @@ def main() -> None:
     parser.add_argument("--exercises-dir", required=True, help="polyglot-benchmark 根目录")
     parser.add_argument("--lang", default="python", help="语言（默认 python）")
     parser.add_argument("--sample", type=int, default=0, help="采样任务数（0=全部）")
+    parser.add_argument("--tasks", nargs="*", default=None,
+                        help="只跑这些任务名（重跑失败题用；默认全部）")
     parser.add_argument("--max-turns", type=int, default=30)
     parser.add_argument("--out", default="bench-results", help="结果输出目录")
     args = parser.parse_args()
 
     tasks = discover_tasks(args.exercises_dir, languages=(args.lang,))
-    if args.sample and args.sample < len(tasks):
-        tasks = tasks[:args.sample]
+    if args.tasks:
+        known = {t.name for t in tasks}
+        missing = sorted(set(args.tasks) - known)
+        if missing:
+            print(f"[eval] 警告：这些任务名不存在，已忽略 {missing}")
+    tasks = select_tasks(tasks, names=args.tasks, sample=args.sample)
+    if not tasks:
+        print("[eval] 没有匹配的任务，退出")
+        return
     print(f"[eval] {args.lang}: {len(tasks)} 个任务，开始跑（模型={model_name_or_default()}）")
 
     results = asyncio.run(_run_all(tasks, args.max_turns))

@@ -38,7 +38,7 @@ from mini_claude.config.loader import ConfigError, load_app_config, migration_hi
 from mini_claude.config.migrate import migrate_legacy_root
 from mini_claude.runtime.loop import RunAborted
 from mini_claude.config.paths import StoragePaths, write_private
-from mini_claude.config.run import RunConfig
+from mini_claude.config.run import RunConfig, run_config_from_app
 from mini_claude.config.specs import AppConfig, render_config_template
 from mini_claude.core.run import Run
 from mini_claude.transport.approval import AutoApproveHandler, CLIApprovalHandler
@@ -217,48 +217,6 @@ def build_config(
     )
 
 
-#: `[context]` 字段名 → `RunConfig` 字段名（配置文件的叫法更短）
-CONTEXT_TO_RUN_CONFIG = {
-    "window": "max_context_window",
-    "threshold": "compress_threshold",
-    "force_threshold": "compress_force_threshold",
-    "warn_ratio": "compress_warn_ratio",
-    "turns": "compress_turns",
-    "force_turns": "compress_force_turns",
-    "keep_recent": "keep_recent_turns",
-    "keep_recent_manual": "keep_recent_manual",
-    "keep_recent_force": "keep_recent_force",
-    "keep_recent_tool_results": "keep_recent_tool_results",
-    "keep_recent_tool_rounds": "keep_recent_tool_rounds",
-    "cooldown": "compress_cooldown",
-}
-
-#: `[retry]` 字段名 → `RunConfig` 字段名
-RETRY_TO_RUN_CONFIG = {
-    "attempts": "retry_attempts",
-    "max_elapsed_s": "retry_max_elapsed_s",
-}
-
-
-def run_config_from_specs(app: AppConfig) -> RunConfig:
-    """只按配置文件组装 `RunConfig`（REPL 每轮用它）。
-
-    REPL 里不套用 `--max-turns` / `--timeout`（命令行开关只作用于一次性任务，
-    否则"启动 REPL 时顺手带的参数"会静默约束整个会话）。
-    """
-    kwargs = {
-        run_field: getattr(app.context, spec_field)
-        for spec_field, run_field in CONTEXT_TO_RUN_CONFIG.items()
-    }
-    kwargs.update({
-        run_field: getattr(app.retry, spec_field)
-        for spec_field, run_field in RETRY_TO_RUN_CONFIG.items()
-    })
-    kwargs["max_turns"] = app.agent.max_turns
-    kwargs["timeout_s"] = app.agent.timeout_s
-    return RunConfig(**kwargs)
-
-
 def resolve_run_config(args: argparse.Namespace, app: AppConfig) -> RunConfig:
     """一次性任务的 RunConfig：配置文件的值 + 显式 CLI 参数覆盖。
 
@@ -267,7 +225,7 @@ def resolve_run_config(args: argparse.Namespace, app: AppConfig) -> RunConfig:
     - --timeout 0 → 不限（None）
     - --timeout N → N 秒
     """
-    cfg = run_config_from_specs(app)
+    cfg = run_config_from_app(app)
     if args.max_turns is not None:
         cfg.max_turns = args.max_turns
     timeout = getattr(args, "timeout", None)
@@ -363,7 +321,7 @@ def run_cli() -> None:
             "运行 `mini-claude config` 查看完整模板与修复指引。[/dim]"
         )
         sys.exit(1)
-    repl_run_config = run_config_from_specs(app)   # REPL 每轮用（CLI 开关不参与）
+    repl_run_config = run_config_from_app(app)   # REPL 每轮用（CLI 开关不参与）
     # 终端的**唯一**写入者：Presenter 的 Live 与 REPL 的 print 必须走同一个 Console
     # （W6-T7）。两个 Console 各自持一份 Live 引用的话，一边打印就绕过了另一边的重绘钩子，
     # 屏幕上出现残缺的 Live 区域 —— T2 离线实测记录里记过这个坑。

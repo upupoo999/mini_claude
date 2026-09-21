@@ -65,6 +65,25 @@ def discover_tasks(
     return tasks
 
 
+def select_tasks(
+    tasks: list[TaskInfo],
+    *,
+    names: list[str] | None = None,
+    sample: int = 0,
+) -> list[TaskInfo]:
+    """按名字过滤 + 采样：`names` 非空时只留这些任务（重跑失败题用），再按 `sample` 截断。
+
+    顺序必须是"先过滤再截断"：反过来的话 `--tasks` 指定的题会被 `--sample` 先砍掉。
+    """
+    picked = list(tasks)
+    if names:
+        wanted = {n.strip() for n in names if n.strip()}
+        picked = [t for t in picked if t.name in wanted]
+    if sample and sample < len(picked):
+        picked = picked[:sample]
+    return picked
+
+
 def task_prompt(task: TaskInfo) -> str:
     """构造模型 prompt：instructions + 骨架。"""
     parts: list[str] = []

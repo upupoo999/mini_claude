@@ -15,7 +15,7 @@ from mini_claude.bootstrap.agent_factory import create_agent
 from mini_claude.bootstrap.system_prompt import DEFAULT_SYSTEM_PROMPT
 from mini_claude.config.agent import AgentConfig, ModelConfig
 from mini_claude.config.loader import load_app_config
-from mini_claude.config.run import RunConfig
+from mini_claude.eval.runner import eval_run_config
 from mini_claude.core.run import Run
 from mini_claude.observability.stats import StatsHook, StatsLedger
 from mini_claude.transport.approval import AutoApproveHandler
@@ -107,10 +107,12 @@ async def run_swe_instance(
     repo_dir = checkout_repo(instance["repo"], instance["base_commit"], cache_dir)
     print(f"[swe] {instance_id}: 仓库就绪，agent 开始修复...", file=sys.stderr, flush=True)
 
+    app = load_app_config() if model is None else None
     model_config = (
-        load_app_config().model if model is None
+        app.model if app is not None
         else ModelConfig(name=getattr(model, "name", "mock"))
     )
+    run_config = eval_run_config(app, max_turns=max_turns)
     config = AgentConfig(
         model=model_config,
         system_prompt=DEFAULT_SYSTEM_PROMPT,
@@ -122,7 +124,7 @@ async def run_swe_instance(
                          launch_id=f"swe-{uuid.uuid4().hex[:8]}")
     loop = create_agent(
         config=config,
-        run_config=RunConfig(max_turns=max_turns),
+        run_config=run_config,
         approval=AutoApproveHandler(),
         presenter=_ProgressPresenter(),
         hooks=[StatsHook(ledger, model=config.model.name)],
@@ -141,7 +143,7 @@ async def run_swe_instance(
     run = Run(run_id=uuid.uuid4().hex[:12], task=instance_id, cwd=repo_dir)
     try:
         await loop.run(run, prompt, config.system_prompt,
-                       run_config=RunConfig(max_turns=max_turns))
+                       run_config=run_config)
     except Exception as e:
         patch = strip_test_changes(collect_patch(repo_dir), instance.get("test_patch", ""))
         await _close_model(loop)

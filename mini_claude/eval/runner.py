@@ -10,14 +10,15 @@ import subprocess
 import tempfile
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from mini_claude.bootstrap.agent_factory import create_agent
 from mini_claude.bootstrap.system_prompt import DEFAULT_SYSTEM_PROMPT
 from mini_claude.config.agent import AgentConfig, ModelConfig
 from mini_claude.config.loader import load_app_config
-from mini_claude.config.run import RunConfig
+from mini_claude.config.run import RunConfig, run_config_from_app
+from mini_claude.config.specs import AppConfig
 from mini_claude.core.run import Run
 from mini_claude.models.mock import MockModel
 from mini_claude.observability.stats import StatsHook, StatsLedger
@@ -45,6 +46,17 @@ def copy_task(task: TaskInfo, dest: Path) -> Path:
     return dest
 
 
+def eval_run_config(app: AppConfig | None, *, max_turns: int) -> RunConfig:
+    """评测用的 `RunConfig` —— 与交互同一套配置口径（见 `run_config_from_app`）。
+
+    `app=None` 表示测试注入 MockModel（不读配置）→ 退回默认值。
+    `[retry]` 以前在评测里是静默失效的：60s 的重试预算会把 provider 抖动的题直接
+    判死（实测 34 题里 5 题栽在这上面），分数被低估却看不出原因。
+    """
+    base = run_config_from_app(app) if app is not None else RunConfig()
+    return replace(base, max_turns=max_turns)
+
+
 async def run_task(
     task: TaskInfo,
     *,
@@ -62,10 +74,12 @@ async def run_task(
     # ② headless agent
     # model=None → 真实 OpenAI 兼容（读 ~/.mini_claude/config.toml）
     # model=MockModel → 测试注入，config.model.name 只是记账标签（不触发读配置）
+    app = load_app_config() if model is None else None
     model_config = (
-        load_app_config().model if model is None
+        app.model if app is not None
         else ModelConfig(name=getattr(model, "name", "mock"))
     )
+    run_config = eval_run_config(app, max_turns=max_turns)
     config = AgentConfig(
         model=model_config,
         system_prompt=DEFAULT_SYSTEM_PROMPT,
@@ -81,7 +95,7 @@ async def run_task(
     hooks = [StatsHook(ledger, model=config.model.name)]
     loop = create_agent(
         config=config,
-        run_config=RunConfig(max_turns=max_turns),
+        run_config=run_config,
         approval=AutoApproveHandler(),
         presenter=NullPresenter(),
         hooks=hooks,
@@ -93,7 +107,7 @@ async def run_task(
     prompt = task_prompt(task)
     run = Run(run_id=uuid.uuid4().hex[:12], task=task.name, cwd=work)
     try:
-        await loop.run(run, prompt, config.system_prompt, run_config=RunConfig(max_turns=max_turns))
+        await loop.run(run, prompt, config.system_prompt, run_config=run_config)
     except Exception as e:
         shutil.rmtree(work, ignore_errors=True)
         return TaskResult(task=task.name, passed=False, seconds=time.monotonic() - started,
