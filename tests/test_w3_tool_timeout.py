@@ -51,9 +51,9 @@ class TestCapabilityField(unittest.TestCase):
         self.assertEqual(ToolCapabilities(timeout_s=1.5).timeout_s, 1.5)
 
     def test_run_shell_declares_outer_timeout(self):
-        """run_shell 外层兜底 60s（内层 args.timeout 默认 30s，先触发 → 消息更精确）。"""
+        """run_shell 外层兜底 300s（内层 args.timeout 默认 30s，先触发 → 消息更精确）。"""
         tool = make_bash_tool()
-        self.assertEqual(tool.capabilities.timeout_s, 60.0)
+        self.assertEqual(tool.capabilities.timeout_s, 300.0)
 
     def test_mcp_tools_always_have_timeout(self):
         """远端可能永不返回 → 无论只读与否都必须有兜底值。"""

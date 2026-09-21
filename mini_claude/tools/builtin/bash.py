@@ -31,12 +31,15 @@ def make_bash_tool(env: ExecutionEnv | None = None) -> BuiltinTool:
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "The shell command to execute"},
-                "timeout": {"type": "number", "description": "Timeout in milliseconds (default: 30000)"},
+                "timeout": {"type": "number", "description": "Timeout in milliseconds (default: 30000, max: 240000)"},
             },
             "required": ["command"],
         },
-        # 外层兜底 60s：工具内 args.timeout（默认 30s）先触发，给出更精确的消息；
+        # 外层兜底 300s：工具内 args.timeout（默认 30s、上限 240s）先触发，给出更精确的消息；
+        # 内层上限必须严格小于外层，否则同一刻触发会退化成"tool limit"这句更模糊的文案。
         # 这一层防的是"内层失效/被绕过"，以及统一 executor 的超时语义（W3-T4）。
-        capabilities=ToolCapabilities(timeout_s=60.0),
+        # 60s → 300s：原来的 60s 逼模型用 `nohup ... &` + 轮询绕过上限，进程反而脱离管理
+        # （ESC / 退出都回收不了），且每轮多烧一次审批和一个回合。
+        capabilities=ToolCapabilities(timeout_s=300.0),
         _run=_run,
     )
