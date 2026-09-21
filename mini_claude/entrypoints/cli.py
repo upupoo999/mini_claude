@@ -182,9 +182,10 @@ def resolve_permission_mode(args: argparse.Namespace, app: AppConfig | None = No
     return "default"
 
 
-def build_approval(mode: str):
+def build_approval(mode: str, screen=None):
+    """审批处理器：交互模式把 Screen 传进去（面板与审批共用唯一写入者，见 approval.ask）。"""
     if mode in ("default", "acceptEdits"):
-        return CLIApprovalHandler()
+        return CLIApprovalHandler(screen=screen)
     return AutoApproveHandler()
 
 
@@ -409,7 +410,7 @@ def run_cli() -> None:
     loop = create_agent(
         config=config,
         run_config=repl_run_config,
-        approval=build_approval(config.permission_mode),
+        approval=build_approval(config.permission_mode, screen=screen),
         presenter=event_sink,
         delta_sink=presenter.render_delta,
         rules=load_permission_rules(),
@@ -419,7 +420,7 @@ def run_cli() -> None:
         bash_env=bash_env,
     )
     loop.stats_ledger = stats_ledger
-    loop.screen = screen      # 常驻面板/状态栏的出口（/resume、/todos clear 要用）
+    loop.screen = screen      # 待办状态栏的出口（/resume、/todos clear 要用）
 
     async def _main() -> None:
         # MCP：连接服务器并注册远端工具（失败只警告，不影响 agent 运行）

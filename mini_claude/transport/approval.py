@@ -118,8 +118,11 @@ def _action_preview(name: str, args: dict[str, Any]) -> str:
 
 
 class CLIApprovalHandler:
-    def __init__(self) -> None:
+    def __init__(self, screen=None) -> None:
         self.last_note: str = ""   # deny 时用户补充的说明（loop 读取发给模型）
+        # Screen（可选）：有它才能做到两件事 —— 输出走**唯一写入者**，
+        # 以及在 input() 期间把 Live 收掉（见 ask() 的注释）。
+        self._screen = screen
 
     async def ask(self, decision: PermissionDecision, tool: Tool, args: dict[str, Any]) -> bool:
         reason = decision.reason or f"{tool.name} requires approval"
@@ -129,14 +132,20 @@ class CLIApprovalHandler:
         if preview:
             body.append(f"\n将要执行: ", style="cyan")
             body.append(preview, style="bold")
-        _console.print(Panel(body, border_style="yellow"))
+        # 审批面板走 Screen（唯一写入者）：自己开一个 Console 会绕过 Live 的重绘钩子。
+        # `input()` 之前必须把 Live 停掉 —— 提示行与 tty 回声会顶偏 Live 的区域，
+        # 之后每次刷新都把上一帧提交进回滚区（面板摘要重复 N 次，2026-09-21 真机复现）。
+        out = self._screen.print if self._screen is not None else _console.print
+        if self._screen is not None:
+            self._screen.pause()
+        out(Panel(body, border_style="yellow"))
         terminal_interrupt.unset_raw()   # 恢复 cooked，否则 input() 在 raw 模式下会卡
         try:
             while True:
                 answer = input("  Allow? (y/n, ? for 完整参数): ").strip().lower()
                 if answer == "?":
-                    _console.print(f"    [dim]tool: {tool.name}[/dim]")
-                    _console.print(f"    [dim]args: {args}[/dim]")
+                    out(f"    [dim]tool: {tool.name}[/dim]")
+                    out(f"    [dim]args: {args}[/dim]")
                     continue
                 if answer in ("y", "yes"):
                     return True
@@ -151,6 +160,8 @@ class CLIApprovalHandler:
             return False
         finally:
             terminal_interrupt.set_raw()   # 重新 raw（让 ESC 继续可中断）
+            if self._screen is not None:
+                self._screen.resume()      # 把在途内容（等待行等）重新画回终端（只画一份）
 
 
 class AutoApproveHandler:
