@@ -162,6 +162,91 @@ class TestPlanCompaction(unittest.TestCase):
                          keep_recent_tool_rounds=1, keep_recent_turns=2)
         self.assertTrue(plan.is_empty)
 
+    # ── B17：pinned 回合所在的轮不能被**轮级**裁剪丢掉 ──────────
+    #
+    # L2(a) 的 `r.pinned` 判定管不到 L2(b)：后者原先纯按"位置窗口"切，
+    # 会把 `todo_write` 所在的旧轮整个丢掉。下面钉四条：
+    #   ① 只丢整轮的路径（`allow_tool_rounds=False`）保护它；
+    #   ② 保护的是**轮**而不是"整轮不动" —— 同轮里可丢的回合仍由 L2(a) 清掉；
+    #   ③ 手动 `/compact` 的 `force_turns` 路径（水位以下也压）同样保护；
+    #   ④ 候选轮全是 pinned → 空计划（调用方据此跳过归档，不白写快照）。
+
+    @staticmethod
+    def mixed_turns() -> list[Message]:
+        """4 轮：T0 = todo_write 回合 + read_file 回合，T1–T3 纯文本。"""
+        return [
+            SystemMessage(content="sys"),
+            UserMessage(content="t0"),
+            AssistantMessage(content=None, tool_calls=[
+                ToolCall(id="a0", name="todo_write", arguments={})]),
+            ToolMessage(tool_call_id="a0", content="x" * 400),
+            AssistantMessage(content=None, tool_calls=[
+                ToolCall(id="a1", name="read_file", arguments={})]),
+            ToolMessage(tool_call_id="a1", content="y" * 400),
+            UserMessage(content="t1"), AssistantMessage(content="ans1"),
+            UserMessage(content="t2"), AssistantMessage(content="ans2"),
+            UserMessage(content="t3"), AssistantMessage(content="ans3"),
+        ]
+
+    def test_pinned_回合所在的轮不被整轮丢掉(self):
+        msgs = self.mixed_turns()
+        plan = self.plan(msgs, pinned_tools=frozenset({"todo_write"}),
+                         keep_recent_turns=1, allow_tool_rounds=False)
+        kept, _ = apply_compaction(msgs, plan)
+        texts = [m.content for m in kept]
+        self.assertIn("t0", texts, "pinned 回合所在的轮保留")
+        self.assertNotIn("t1", texts)
+        self.assertNotIn("t2", texts, "其余旧轮照丢")
+        self.assertIn("t3", texts, "窗口内的轮不动")
+        self.assertEqual(plan.dropped_turns, 2)
+
+    def test_同轮里可丢的回合仍被清理(self):
+        """保护的是轮，不是"这一轮整个动不得" —— 别把 pinned 做成压缩开关。"""
+        msgs = self.mixed_turns()
+        plan = self.plan(msgs, pinned_tools=frozenset({"todo_write"}),
+                         keep_recent_tool_rounds=0, keep_recent_turns=1)
+        kept, _ = apply_compaction(msgs, plan)
+        kept_ids = [
+            m.tool_call_id for m in kept if isinstance(m, ToolMessage)
+        ]
+        self.assertEqual(kept_ids, ["a0"],
+                         "同轮的 read 回合被 L2(a) 清掉，pinned 回合留下")
+
+    def test_手动路径的_force_turns_同样保护(self):
+        """手动 `/compact` 走 `force_turns=True`（不看水位），保护不能漏掉这条路径。"""
+        msgs = self.mixed_turns()
+        plan = self.plan(msgs, pinned_tools=frozenset({"todo_write"}),
+                         usage_tokens=100, target_tokens=1000,   # 水位以下
+                         force_turns=True, emptied_rounds_only=True,
+                         keep_recent_turns=1)
+        kept, _ = apply_compaction(msgs, plan)
+        texts = [m.content for m in kept]
+        self.assertIn("t0", texts)
+        self.assertNotIn("t1", texts)
+        self.assertEqual(plan.dropped_turns, 2)
+
+    def test_候选轮全是_pinned_时返回空计划(self):
+        msgs: list[Message] = [
+            SystemMessage(content="sys"),
+            UserMessage(content="t0"),
+            AssistantMessage(content=None, tool_calls=[
+                ToolCall(id="a0", name="todo_write", arguments={})]),
+            ToolMessage(tool_call_id="a0", content="x" * 400),
+            UserMessage(content="t1"), AssistantMessage(content="ans1"),
+        ]
+        plan = self.plan(msgs, pinned_tools=frozenset({"todo_write"}),
+                         keep_recent_turns=1, allow_tool_rounds=False)
+        self.assertTrue(plan.is_empty, "没有可丢的轮 → 空计划（不归档、不记账）")
+
+    def test_保留的_pinned_轮仍是完整的一轮(self):
+        msgs = self.mixed_turns()
+        plan = self.plan(msgs, pinned_tools=frozenset({"todo_write"}),
+                         keep_recent_turns=1, allow_tool_rounds=False)
+        kept, _ = apply_compaction(msgs, plan)
+        _, spans = turn_spans(kept)
+        self.assertEqual(len(spans), 2, "T0（pinned）+ T3（窗口内）")
+        self.assertIsInstance(kept[spans[0][0]], UserMessage, "轮首 user 没被拆掉")
+
     def test_不完整回合不删(self):
         msgs: list[Message] = [
             SystemMessage(content="sys"),

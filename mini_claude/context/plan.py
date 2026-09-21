@@ -7,7 +7,9 @@
 层级（需求 §5.2 / §5.3）：
 - **L2(a) 工具回合**：`assistant(tool_calls)` + 它全部 `tool` 结果，成对删；
   跳过 `pinned`（W6 的 todo）与结果不全的回合。
-- **L2(b) 用户轮**：L2(a) 之后仍超水位时，丢最旧的整轮（保留最近 N 轮）。
+- **L2(b) 用户轮**：L2(a) 之后仍超水位时，丢最旧的整轮（保留最近 N 轮）；
+  含 `pinned` 回合的轮整轮保留（B17）—— pinned 的语义是"这个回合承载常驻状态"，
+  轮级裁剪同样受它约束，不能靠"位置窗口"绕过。
 
 判据（B+K，需求 §9.1）：从最旧的候选回合开始逐条删，直到
 `usage - freed <= target_tokens`，或候选耗尽（保底是最近 K 个回合）。
@@ -117,9 +119,18 @@ def plan_compaction(
         keep_turns = max(1, int(keep_recent_turns))
         if len(spans) > keep_turns:
             kept_from = spans[len(spans) - keep_turns][0]
+            # B17：pinned 回合所在的轮整轮保留。轮级裁剪原先只看"位置窗口"，
+            # 会把 `todo_write` 所在的旧轮整个丢掉 —— L2(a) 的 `r.pinned` 判定管不到这里。
+            # 为什么连整轮一起保留、而不是只留那个回合：轮是压缩的最小单位（不拆半轮），
+            # 只留回合会让它脱离用户轮（`turn_spans` 会把孤儿并进下一轮），历史不再轮次对齐。
+            # 代价：多次 `todo_write` 会让多个旧轮免疫 L2(b)；那些轮里**可丢的**非 pinned
+            # 回合仍由 L2(a) 清理，留在历史里的只是"轮首 user + pinned 回合"这点骨架。
+            pinned_turn_starts = {r.start for r in rounds if r.pinned}
             for start, end in spans:
                 if start >= kept_from:
                     break
+                if any(i in pinned_turn_starts for i in range(start, end)):
+                    continue
                 dropped_spans.append((start, end))
                 removed_turn_indexes.update(range(start, end))
             dropped_turns = len(dropped_spans)
