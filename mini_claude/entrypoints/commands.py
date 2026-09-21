@@ -27,7 +27,7 @@ from mini_claude.session.manager import SessionManager
 from mini_claude.session.store import list_sessions, load_session_data
 from mini_claude.config.run import RunConfig
 from mini_claude.transport.presenter import RichPresenter, fmt_tokens
-from mini_claude.entrypoints.ui import _console, fmt_ts, load_failure_reason, push_todos
+from mini_claude.entrypoints.ui import _console, fmt_ts, load_failure_reason
 
 COMMANDS = [
     "/help", "/compact", "/history", "/restore", "/undo", "/stats", "/status",
@@ -65,7 +65,7 @@ def print_help() -> None:
         ]),
         ("Plan", [
             ("/todos", "查看当前待办（模型用 todo_write 记的进度）"),
-            ("/todos clear", "清空待办面板（只影响显示，不动模型上下文）"),
+            ("/todos clear", "清空待办块（只影响显示，不动模型上下文）"),
             ("/plan <任务>", "进入 plan 模式：只读探索 + 写计划文件"),
             ("/execute", "执行已批准的计划"),
             ("/revise <反馈>", "按反馈修订计划"),
@@ -214,7 +214,7 @@ async def handle_repl_command(loop, session, line: str) -> bool:
             _console.print(f"[red]archive {seq} not found (see /history)[/red]")
             return True
         session.replace(msgs)
-        # 历史被整体替换 → 待办面板也要跟着回到那个时点（否则显示的是"未来"的状态）
+        # 历史被整体替换 → 待办块也要跟着回到那个时点（否则显示的是"未来"的状态）
         board = getattr(loop, "todo_board", None)
         if board is not None:
             board.rebuild(last_todos_in(msgs))
@@ -388,7 +388,7 @@ def cmd_resume(line: str, system_prompt: str):
 
 
 def cmd_todos(loop, line: str) -> bool:
-    """ /todos [clear] —— 查看 / 清空待办面板。
+    """ /todos [clear] —— 查看 / 清空待办块。
 
     `clear` 只清**显示**：待办的真相在会话历史里（模型自己看到的状态没变），
     所以清完模型也不会"重新规划"——想让它重来就对它说清楚。
@@ -399,8 +399,8 @@ def cmd_todos(loop, line: str) -> bool:
         return True
     if line.split()[1:2] == ["clear"]:
         if board.clear():
-            push_todos(loop, ())       # 常驻面板跟着清（否则屏幕上还留着已清空的待办）
-            _console.print("[dim]待办面板已清空（模型上下文里的记录不动）[/dim]")
+            # 状态栏每帧都重读板子（ui.toolbar_text），这里不用再推一次
+            _console.print("[dim]待办已清空（只在显示层；模型上下文里的记录不动）[/dim]")
         else:
             _console.print("[dim]没有待办可清[/dim]")
         return True

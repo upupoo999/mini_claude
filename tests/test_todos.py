@@ -6,7 +6,7 @@
 3. 接线 —— 工具 → 板子 → loop 广播 `TodosUpdated`（含"同轮多次各发一次"）
 
 为什么"同轮多次"要单独钉：契约写死了每次调用都广播（消费方以最后一次为准），
-图省事只发第一次的话面板会停在中间态，而且从历史重建的结果和面板不一致。
+图省事只发第一次的话显示会停在中间态，而且从历史重建的结果和它对不上。
 """
 import asyncio
 import json
@@ -117,13 +117,13 @@ class TestRender(unittest.TestCase):
         # 进行中的那一项要露出来（用户想知道"现在在干嘛"）
         self.assertIn("b", summarize(parse_todos(_items(("a", "completed"), ("b", "in_progress")))))
 
-    def test_面板行与截断(self):
+    def test_状态栏行与截断(self):
         todos = parse_todos(_items(*[(f"t{i}", "pending") for i in range(9)]))
         full = render_panel(todos, max_lines=None)
         self.assertEqual(len(full), 9, "用户显式要看 → 不截断")
         self.assertEqual(full[0], "[ ] t0")
         panel = render_panel(todos)
-        self.assertEqual(len(panel), 6, "常驻面板不超过 max_lines 行")
+        self.assertEqual(len(panel), 6, "状态栏这块不超过 max_lines 行")
         self.assertIn("(+4 more)", panel[-1])
 
     def test_状态标记(self):
@@ -159,7 +159,7 @@ class TestLastTodosIn(unittest.TestCase):
         self.assertIsNone(last_todos_in(_FakeHistory.build(name="read_file")))
 
     def test_不是结构化结果就跳过(self):
-        """旧格式 / 被截断的结果不能让面板误判成空（宁可保持上一次）。"""
+        """旧格式 / 被截断的结果不能让待办块误判成空（宁可保持上一次）。"""
         good = {"todos": _items(("a", "completed"))}
         history = _FakeHistory.build(good, "Todos updated (1/1)")
         self.assertEqual([t.content for t in last_todos_in(history)], ["a"])
@@ -190,7 +190,7 @@ class TestTodoBoard(unittest.TestCase):
         board = TodoBoard()
         board.rebuild(last_todos_in(_FakeHistory.build({"todos": _items(("a", "in_progress"))})))
         self.assertEqual([t.content for t in board.todos], ["a"])
-        board.rebuild(None)   # 会话里没有待办 → 面板空
+        board.rebuild(None)   # 会话里没有待办 → 板子空
         self.assertTrue(board.is_empty())
 
 
@@ -217,7 +217,7 @@ class TestTodoWriteTool(unittest.IsolatedAsyncioTestCase):
         self.assertIn("todo_write rejected", result.output)
         self.assertEqual(self.board.revision, 0, "失败不能改状态（部分生效最难查）")
 
-    async def test_空列表等于收起面板(self):
+    async def test_空列表等于收起这一块(self):
         self.board.update(parse_todos(_items(("a", "pending"))))
         result = await self._run({"todos": []})
         self.assertTrue(result.ok)
@@ -290,7 +290,7 @@ class TestTodoWiring(_E2E):
         self.assertEqual(len(todos_events), 2)
         self.assertEqual(todos_events[0].todos[0].content, "读源码")
         self.assertEqual([t.content for t in todos_events[1].todos], ["读源码", "写测试"])
-        # 事件发生在对应工具的结果之后（面板不会先于工具结果更新）
+        # 事件发生在对应工具的结果之后（显示不会先于工具结果更新）
         order = [type(e).__name__ for e in self.events]
         completed = [i for i, n in enumerate(order) if n == "ToolCallCompleted"]
         emitted = [i for i, n in enumerate(order) if n == "TodosUpdated"]
@@ -360,7 +360,7 @@ class TestTodosCommand(unittest.TestCase):
             self.commands._console = original
         return buf.getvalue()
 
-    def test_空面板给出提示(self):
+    def test_板子为空给出提示(self):
         out = self._run("/todos")
         self.assertIn("no todos yet", out)
 
@@ -382,25 +382,28 @@ class TestTodosCommand(unittest.TestCase):
         self.loop.todo_board = None
         self.assertIn("not available", self._run("/todos"))
 
-    def test_clear_同时收起常驻面板(self):
-        """面板是显示层：清空板子必须把常驻面板一起收掉，否则屏幕上还留着待办。"""
-        pushed: list = []
+    def test_clear_后状态栏里这块跟着消失(self):
+        """待办只在底部状态栏显示（2026-09-21 起）。
 
-        class _Screen:
-            def set_todos(self, todos):
-                pushed.append(todos)
+        状态栏是**每帧现读** `loop.todo_board` 的（`ui.toolbar_text`），所以不存在
+        "推给屏幕"这回事 —— 这条用例锁的是用户看到的结果：清完，状态栏里没这一块了。
+        """
+        from mini_claude.entrypoints.ui import toolbar_text
+        from mini_claude.entrypoints.plan import PlanState
 
-        self.loop.screen = _Screen()
+        plan = PlanState("sys")
+        self.loop.todo_board.update(parse_todos(_items(("读源码", "pending"))))
+        before = toolbar_text(self.loop, plan, default_mode="default", default_model="mock")
+        self.assertIn("读源码", before, "清空之前状态栏里有它")
+
         self._run("/todos clear")
-        self.assertEqual(pushed, [], "空板子没什么可清 → 不推（免得白重绘）")
-
-        self.loop.todo_board.update(parse_todos(_items(("a", "pending"))))
-        self._run("/todos clear")
-        self.assertEqual(pushed, [()])
+        after = toolbar_text(self.loop, plan, default_mode="default", default_model="mock")
+        self.assertNotIn("读源码", after, "清空之后状态栏里不该还有它")
+        self.assertIn("<b>default</b>", after, "状态行本身照旧")
 
 
 class TestTodoBoardSyncOnResume(unittest.TestCase):
-    """换会话 / 回滚归档后，面板必须跟着历史走（否则显示的是别的会话的状态）。"""
+    """换会话 / 回滚归档后，待办必须跟着历史走（否则显示的是别的会话的状态）。"""
 
     def test_按历史重建(self):
         from mini_claude.entrypoints.repl import sync_todo_board
@@ -431,11 +434,11 @@ class TestSnapshotAndReminder(unittest.TestCase):
         todos = parse_todos(_items(*[(f"t{i}", "pending") for i in range(10)]))
         snapshot = render_snapshot(todos)
         self.assertEqual(len(snapshot.splitlines()), 10)
-        # 与面板的差别：面板会省行，快照不会（省行会让模型以为待办变少了）
+        # 与状态栏的差别：状态栏会省行，快照不会（省行会让模型以为待办变少了）
         self.assertNotIn("more)", snapshot)
         self.assertEqual(len(render_panel(todos)), 6)
 
-    def test_快照标记与面板一致(self):
+    def test_快照标记与状态栏一致(self):
         todos = parse_todos(_items(("a", "completed"), ("b", "in_progress"), ("c", "pending")))
         self.assertEqual(render_snapshot(todos).splitlines(), render_panel(todos, max_lines=None))
 
@@ -621,7 +624,7 @@ class TestNagWiring(_E2E):
         loop._maybe_remind_todos(session, copied)
         self.assertEqual(len([m for m in copied if is_todo_reminder(m)]), 1)
 
-    async def test_面板为空时永不提醒(self):
+    async def test_板子为空时永不提醒(self):
         loop = self._agent(["ok", "ok", "ok", "ok"])
         for i in range(4):
             await self._say(loop, f"第{i}轮", first=(i == 0))
@@ -630,9 +633,9 @@ class TestNagWiring(_E2E):
 
 
 class TestTodoPanelE2E(unittest.IsolatedAsyncioTestCase):
-    """真 loop + 真 Presenter + 模拟终端：面板在运行期出现，收尾时收掉（W6-T7）。"""
+    """真 loop + 真 Presenter + 模拟终端：待办**不进终端**，其余照常（2026-09-21）。"""
 
-    async def test_面板随运行出现_随run结束收起(self):
+    async def test_run_期终端里不出现待办(self):
         from rich.console import Console
 
         from mini_claude.core.events import RunCompleted
@@ -645,7 +648,7 @@ class TestTodoPanelE2E(unittest.IsolatedAsyncioTestCase):
             file=TerminalFile(term), force_terminal=True, width=60, height=20, no_color=True,
         ))
         # Live 活动时 Rich 会替换 sys.stdout —— 用完必须收干净（否则测试输出会被写进模拟终端）
-        self.addCleanup(lambda: (screen.end_stream(), screen.set_todos(())))
+        self.addCleanup(lambda: (screen.end_stream(), screen.set_busy(None)))
 
         tmp = tempfile.mkdtemp()
         loop = create_agent(
@@ -665,26 +668,27 @@ class TestTodoPanelE2E(unittest.IsolatedAsyncioTestCase):
 
         presenter = RichPresenter(streaming=False, screen=screen)
         screens: list[list[str]] = []
+        events: list = []
 
         def sink(event):
             presenter(event)
+            events.append(event)
             screens.append([ln for ln in term.visible if ln])
 
         loop._event_sink = sink
         await loop.run(Run(run_id="r1", task="多步任务", cwd=Path(tmp)), "多步任务", "sys")
 
-        # 面板出现在待办事件之后（那一刻屏幕上确实有它）
+        from mini_claude.core.events import TodosUpdated
+
         def has_panel(snap: list[str]) -> bool:
             return any(ln.startswith("☑ ") and "completed" in ln for ln in snap)
 
-        panel_idx = [i for i, snap in enumerate(screens) if has_panel(snap)]
-        self.assertTrue(panel_idx, "运行期间面板必须可见")
-        first = screens[panel_idx[0]]
-        self.assertIn("☑ 0/1 completed · 读源码", first, "摘要行")
-        self.assertIn("[>] 读源码", first, "待办行")
-        self.assertIn("  ☑ Todo (0/1)", first, "工具行仍在（面板不吞掉普通打印）")
-
-        # 收尾：面板收掉（终端让回去），答案留在屏幕上
-        self.assertFalse(has_panel(screens[-1]), "Run 结束后面板不该还挂着")
+        # 事件照发（观测/状态栏都靠它），但**屏幕上任何时候都不该有面板**
+        self.assertTrue(any(isinstance(e, TodosUpdated) for e in events),
+                        "待办事件本身要发（面板撤了，事件不能跟着没）")
+        self.assertFalse([i for i, snap in enumerate(screens) if has_panel(snap)],
+                         "待办只走底部状态栏：Run 期间终端里不该出现面板")
+        self.assertTrue(any(any("  ☑ Todo (0/1)" in ln for ln in snap) for snap in screens),
+                        "工具行照常（面板撤了不影响普通打印）")
         self.assertTrue(any("done" in ln for ln in screens[-1]))
         self.assertIsInstance(loop.session.history[-1], AssistantMessage)

@@ -2,13 +2,13 @@
 
 为什么要单独一层：四个模块都要用它 —— `tools`（`todo_write` 写入）、
 `runtime`（发现变化并广播事件）、`context`（压缩后重注入）、
-`transport` / `entrypoints`（面板与 `/todos` 渲染）。放进任何一层都会制造跨层依赖。
+`entrypoints`（底部状态栏与 `/todos` 渲染）。放进任何一层都会制造跨层依赖。
 
 **真相只有一个：会话历史**。模型每次 `todo_write` 的**结果**里带着完整列表，
 `last_todos_in(history)` 能把它读回来 —— 所以压缩、`/resume`、无 REPL 的嵌入用法
-都不需要为待办发明持久化格式。`TodoBoard` 只是内存里的投影（广播 + 面板用）。
+都不需要为待办发明持久化格式。`TodoBoard` 只是内存里的投影（广播 + 状态栏用）。
 
-为什么不给模型"隐藏开关"：模型只能靠"全部完成 → 传空列表"收起面板，
+为什么不给模型"隐藏开关"：模型只能靠"全部完成 → 传空列表"让这一块消失，
 这是"完成即收起"，不是逃避提醒的后门（用户想收起用 `/todos clear`）。
 """
 from __future__ import annotations
@@ -24,15 +24,14 @@ TODO_TOOL_NAME = "todo_write"
 #: 一次最多多少项（超过就是"清单当笔记写"，提醒反而被稀释）
 MAX_TODOS = 20
 STATUSES = ("pending", "in_progress", "completed")
-#: 状态 → 渲染标记（面板 / 快照 / 工具行共用同一套）
+#: 状态 → 渲染标记（状态栏 / 快照 / 工具行共用同一套）
 STATUS_MARKS = {"completed": "[x]", "in_progress": "[>]", "pending": "[ ]"}
 
 #: 状态 → 样式**名**（不是 Rich 对象：core 不认识 Rich）。
-#: 展示层照抄即可 —— 这样"哪一行该暗、哪一行该亮"只有一处定义，
-#: 常驻面板（Live）与底部状态栏不会各写一套。
+#: 展示层照抄即可 —— 这样"哪一行该暗、哪一行该亮"只有一处定义（底部状态栏）。
 STATUS_STYLES = {"completed": "dim", "in_progress": "yellow", "pending": ""}
 
-#: 面板标题（一行摘要）：`☑ 1/3 completed · Running tests`
+#: 状态栏那一块的标题（一行摘要）：`☑ 1/3 completed · Running tests`
 PANEL_TITLE = "☑"
 
 #: nag 的默认阈值：锚点之后累计多少个用户轮还没碰待办就提醒一次。
@@ -68,7 +67,7 @@ class TodoItem:
 def parse_todos(raw: object) -> tuple[TodoItem, ...]:
     """把工具的 `todos` 参数校验成 `TodoItem` 元组；不合法抛 `TodoFormatError`。
 
-    空列表是**合法**的 —— 它表示"全部完成，收起面板"（不是错误，也不是"没传"）。
+    空列表是**合法**的 —— 它表示"全部完成，收起这一块"（不是错误，也不是"没传"）。
     """
     if not isinstance(raw, list):
         raise TodoFormatError("todos must be a list of objects")
@@ -109,7 +108,7 @@ def parse_todos(raw: object) -> tuple[TodoItem, ...]:
 def summarize(todos) -> str:
     """一行进度摘要：`2/4 completed · Running tests`（空列表 → `cleared`）。
 
-    工具出参、面板标题、`/todos` 都用它，保证"同一份状态只有一种说法"。
+    工具出参、这一块的标题、`/todos` 都用它，保证"同一份状态只有一种说法"。
     """
     todos = tuple(todos)
     if not todos:
@@ -121,10 +120,10 @@ def summarize(todos) -> str:
 
 
 def render_panel(todos, *, max_lines: int | None = 6) -> list[str]:
-    """面板 / `/todos` 共用的行渲染。
+    """状态栏 / `/todos` 共用的行渲染。
 
     `max_lines=None` → 全部行（用户显式要 `/todos` 时不该藏着）；
-    否则超出就留 `max_lines - 1` 行 + 一行"... (+N more)" —— 常驻面板永远不占满屏幕。
+    否则超出就留 `max_lines - 1` 行 + 一行"... (+N more)" —— 状态栏这块永远不占满屏幕。
     """
     lines = [t.line() for t in todos]
     if max_lines is None or len(lines) <= max_lines:
@@ -134,13 +133,13 @@ def render_panel(todos, *, max_lines: int | None = 6) -> list[str]:
 
 
 def panel_rows(todos, *, max_lines: int = 6) -> list[tuple[str, str]]:
-    """常驻面板的一整块：`[(文本, 样式名), ...]`，含标题行与截断；空列表 → `[]`。
+    """状态栏的一整块：`[(文本, 样式名), ...]`，含标题行与截断；空列表 → `[]`。
 
     为什么返回 `(文本, 样式名)` 而不是 Rich 对象：core 不认识 Rich，
-    但"面板长什么样"必须只有一个出处 —— `transport` 拿它拼 Rich，`entrypoints`
+    但"这一块长什么样"必须只有一个出处 —— `transport` 拿它拼 Rich，`entrypoints`
     拿它拼状态栏文案。样式名是两层共用的最小公约数。
 
-    标题用 `summarize()`：面板被截断时，"有几项 / 哪项在做"必须还能读出来。
+    标题用 `summarize()`：被截断时，"有几项 / 哪项在做"必须还能读出来。
     """
     todos = tuple(todos)
     if not todos:
@@ -157,7 +156,7 @@ def panel_rows(todos, *, max_lines: int = 6) -> list[tuple[str, str]]:
 def render_snapshot(todos) -> str:
     """快照：只含待办行，**不截断**。
 
-    与 `render_panel` 的差别在受众：面板给人看，超长可以省（"... (+N more)"）；
+    与 `render_panel` 的差别在受众：状态栏给人看，超长可以省（"... (+N more)"）；
     快照给模型看，省一行它就以为"待办变少了" —— 而纠正这个正是提醒的目的。
     """
     return "\n".join(t.line() for t in todos)
@@ -230,7 +229,7 @@ def stale_rounds(history, *, limit: int = REMIND_AFTER_ROUNDS) -> int:
 
 
 class TodoBoard:
-    """待办的**内存投影**：工具写它、loop 靠它发现变化、面板读它。
+    """待办的**内存投影**：工具写它、loop 靠它发现变化、状态栏读它。
 
     不加锁：写它的只有 `todo_write`（`concurrency_safe=False`，串行执行）与入口层命令。
     `revision` 每写一次 +1，loop 用它判断"有没有新版本要广播" ——
@@ -253,7 +252,7 @@ class TodoBoard:
         self.update(todos or ())
 
     def clear(self) -> bool:
-        """清空面板（用户 `/todos clear`）。返回是否真的变了（空 → 提示"没什么可清"）。"""
+        """清空显示（用户 `/todos clear`）。返回是否真的变了（空 → 提示"没什么可清"）。"""
         if not self.todos:
             return False
         self.update(())
@@ -285,5 +284,5 @@ def last_todos_in(history: list[Message]) -> tuple[TodoItem, ...] | None:
             payload = json.loads(msg.content)
             found = parse_todos(payload["todos"])
         except (ValueError, TypeError, KeyError):
-            continue    # 不是我们的结构化结果（旧格式 / 被截断）→ 跳过，别把面板清空
+            continue    # 不是我们的结构化结果（旧格式 / 被截断）→ 跳过，别把待办清空
     return found

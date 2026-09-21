@@ -4,7 +4,7 @@
 ------------
 B13 的根因是"多个组件同时往终端写"：RichPresenter 里有两条写路径（`console.print`
 与流式 `Live`），每个事件分支都要先 `_stop_stream()` 互相防御。W6 还要再加
-等待提示与常驻面板 —— 与其把防御点从 4 个变成 8 个，不如把"谁在写终端"
+等待提示 —— 与其把防御点从 4 个变成 8 个，不如把"谁在写终端"
 收敛成一个对象：**这块屏幕只有 Screen 能碰**。
 
 关键事实（Rich 15）
@@ -16,7 +16,7 @@ B13 的根因是"多个组件同时往终端写"：RichPresenter 里有两条写
 
 分工
 ----
-- `Screen`：只管**显示状态**（流式窗口 + 后续的等待提示 / 待办面板）与那一个 `Live`
+- `Screen`：只管**显示状态**（流式窗口 + 等待提示）与那一个 `Live`
 - `RichPresenter`：只管**事件 → 显示**的翻译与语义状态（谁开始了、耗时多久、折没折叠）
 """
 from __future__ import annotations
@@ -29,9 +29,6 @@ from collections.abc import Callable
 from rich.console import Console, Group, RenderableType
 from rich.live import Live
 from rich.text import Text
-
-from mini_claude.core.todos import panel_rows
-
 
 class Screen:
     """终端输出的唯一入口（可注入 console；非交互时退化为纯文本）。"""
@@ -46,10 +43,6 @@ class Screen:
     TICK_HZ = 4.0
     #: 等待提示的转圈字符（Braille 图案，与 Claude Code / Codex 同款观感）
     SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
-    #: 常驻面板最多显示几行待办（+1 行摘要）。多出来的收成 `... (+N more)`：
-    #: Live 区域越高，能显示的回答就越少 —— 待办是参考信息，不该抢正文的地方。
-    PANEL_MAX_LINES = 6
-
     def __init__(
         self,
         console: Console | None = None,
@@ -71,8 +64,6 @@ class Screen:
         self.stream_frames = 0
         self._busy: str | None = None
         self._busy_since = 0.0
-        #: 常驻待办面板（空元组 = 不显示）。它是**投影**，真相在会话历史里（W6-T5）。
-        self._todos: tuple = ()
         self._ticker: threading.Thread | None = None
         self._ticker_stop: threading.Event | None = None
 
@@ -100,11 +91,6 @@ class Screen:
     def busy(self) -> str | None:
         """当前等待提示的文案（None = 没有等待提示）。"""
         return self._busy
-
-    @property
-    def todos(self) -> tuple:
-        """当前面板上的待办（空元组 = 没有面板）。"""
-        return self._todos
 
     @property
     def ticker_running(self) -> bool:
@@ -142,45 +128,28 @@ class Screen:
         self._refresh()
         self._sync_ticker()
 
-    # ── 常驻待办面板 ────────────────────────────────────────
+    # ── 独占终端（input() / 审批）────────────────────────────
 
-    def set_todos(self, todos) -> None:
-        """更新常驻待办面板（空 → 不显示，收起这一格）。
+    def pause(self) -> None:
+        """临时把 Live 从终端收掉：`input()` / 审批这类要独占终端的交互用。
 
-        **只在 Run 进行中显示**：Run 结束由 Presenter 清空（见 `presenter.py` 的
-        `RunCompleted` 分支）。空闲时终端归 prompt_toolkit 管 —— Rich 的 Live 与它的
-        输入行会互相抢屏（Live 活动期间 Rich 会把 `sys.stdout` 换成自己的代理，
-        prompt_toolkit 的重绘会被当成 Rich 的输出），那个交互没法离线验证，
-        所以空闲期的"常驻"由底部状态栏负责（`entrypoints/ui.py:toolbar_text`）。
+        为什么必须停：Rich 的 Live 靠"光标上移 N 行 + 重绘"维持自己的区域。`input()`
+        的提示行与 tty 回声直接写在光标处，会把这块区域顶偏 —— 之后每次刷新都只能
+        重画第一行，**上一帧剩下的行被提交进回滚区**（真机 pty 实测：待办面板时代
+        摘要能在一次审批里重复十几份，2026-09-21 复现 → docs/tech-debt.md B18）。
 
-        不用 `=` 直接赋值就能做到幂等：状态相同就不重绘（面板每次工具结果后都会被推一次）。
+        与 `_refresh()` 的"没内容就收 Live"同一条路径：先擦上一帧再停，不留残影。
+        配对使用 `resume()`：Live 区域永远只有一份内容。
         """
-        todos = tuple(todos or ())
-        if todos == self._todos:
+        if self._live is None:
             return
-        self._todos = todos
-        if not self._interactive:
-            return
+        self._live.update(Text(""), refresh=True)   # 先擦掉当前帧
+        self._live.stop()
+        self._live = None
+
+    def resume(self) -> None:
+        """`pause()` 的配对：按当前状态重画一帧（没有内容 = 空操作）。"""
         self._refresh()
-
-    def panel_text(self) -> str:
-        """面板当前文案（多行；没有面板时为空串）。测试与调试用。"""
-        return "\n".join(text for text, _ in self._todo_rows())
-
-    def _todo_rows(self) -> list[tuple[str, str]]:
-        return panel_rows(self._todos, max_lines=self.PANEL_MAX_LINES) if self._todos else []
-
-    def _todo_renderable(self) -> Text | None:
-        """面板 → 富文本。逐行上样式：`[x]` 这类方括号必须走 Text（Rich 会当 markup 吃掉）。"""
-        rows = self._todo_rows()
-        if not rows:
-            return None
-        block = Text()
-        for i, (line, style) in enumerate(rows):
-            if i:
-                block.append("\n")
-            block.append(line, style=style)
-        return block
 
     def busy_text(self) -> str:
         """当前该显示的提示行：`⠹ 等待模型… 3.4s`（无提示时返回空串）。"""
@@ -240,15 +209,13 @@ class Screen:
     # ── 窗口 ─────────────────────────────────────────────────
 
     def stream_height(self) -> int:
-        """流式窗口可用行数 = 终端高 − 待办面板 − 等待提示 − 1（安全边距）。
+        """流式窗口可用行数 = 终端高 − 等待提示 − 1（安全边距）。
 
-        必须扣掉面板与提示占的行：Live 的 renderable 一旦高过屏幕，Rich 就擦不掉
-        滚出可视区的行（B13）—— 面板正好是"平时不在、需要时才出现"的那部分，
-        不扣的话"面板出现"就成了新的触发条件。
+        必须扣掉提示占的行：Live 的 renderable 一旦高过屏幕，Rich 就擦不掉
+        滚出可视区的行（B13）—— 等待提示正好是"平时不在、需要时才出现"的那部分，
+        不扣的话"提示出现"就成了新的触发条件。
         """
         used = 1
-        if self._todos:
-            used += len(self._todo_rows())
         if self._busy:
             used += 1
         return max(3, self._console.size.height - used)
@@ -276,23 +243,19 @@ class Screen:
     # ── 渲染（内部细节）─────────────────────────────────────
 
     def _has_content(self) -> bool:
-        return bool(self._stream or self._busy or self._todos)
+        return bool(self._stream or self._busy)
 
     def _renderable(self) -> RenderableType:
-        """当前该显示的东西（从上到下：流式窗口、待办面板、等待提示）。
+        """当前该显示的东西（从上到下：流式窗口、等待提示）。
 
         顺序的理由：正文在上、状态在下 —— 状态行贴着输入提示，位置稳定，
-        不会因为回答变长而上下跳；面板夹在中间，离提示比正文近。
-
-        三者同时存在只是过渡瞬间（有流式内容时等待提示自动让位），不需要分区布局，
-        但**必须**在 `stream_height` 里把面板与提示的行数算进去，否则 Live 会高过屏幕。
+        不会因为回答变长而上下跳。两者同时存在只是过渡瞬间（有流式内容时等待提示
+        自动让位），不需要分区布局，但**必须**在 `stream_height` 里把提示的行数
+        算进去，否则 Live 会高过屏幕。
         """
         parts: list[RenderableType] = []
         if self._stream:
             parts.append(Text(self.window()))
-        panel = self._todo_renderable()
-        if panel is not None:
-            parts.append(panel)
         if self._busy:
             parts.append(Text(self.busy_text(), style="yellow"))
         if not parts:

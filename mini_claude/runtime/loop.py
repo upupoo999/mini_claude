@@ -130,7 +130,7 @@ class AgentLoop:
         """待办投影（入口层的 `/todos` 与测试读它）。
 
         唯一写入者是 `todo_write` 工具（同一份实例由 bootstrap 交给两边）。
-        只读属性是刻意的：换一份板子会让 loop 的广播与面板读到不同的状态。
+        只读属性是刻意的：换一份板子会让 loop 的广播与显示层读到不同的状态。
         """
         return self._todo_board
 

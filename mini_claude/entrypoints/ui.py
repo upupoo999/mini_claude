@@ -75,14 +75,15 @@ def toolbar_text(loop, plan: PlanState, *, default_mode: str, default_model: str
 
     两段（多行 toolbar 由 prompt_toolkit 自己支持，`Window(height=Dimension(min=1))`）：
 
-    1. **待办面板**（有才显示）：`☑ 1/3 completed · Running tests` + 待办行
+    1. **待办块**（有才显示）：`☑ 1/3 completed · Running tests` + 待办行
     2. **状态行**：`<b>mode</b> [PLAN] | model 1234 tok`
 
-    为什么待办放在状态栏而不是靠 Live 常驻：空闲时终端归 prompt_toolkit 管，
+    待办**只在这里显示**（2026-09-21 决定）：空闲时终端归 prompt_toolkit 管，
     挂着的 Live 会跟输入行互相抢屏（Live 活动期间 Rich 会把 `sys.stdout` 换成自己的
-    代理，prompt_toolkit 的每次重绘都会被当成 Rich 的输出）。运行期间则反过来 ——
-    那时 prompt_toolkit 不在画，待办走 Live 面板（`Screen.set_todos`）。
-    两侧显示的是**同一份** `panel_rows()`，所以不会出现两种说法。
+    代理，prompt_toolkit 的每次重绘都会被当成 Rich 的输出）；Run 期间则不让待办
+    占用 Live（流式正文 + 等待提示已经够用，多一块待办只会挤压正文、还要多一处
+    和 `input()` 抢终端的地方）。数据源始终是 `loop.todo_board`，读的时候是活的，
+    所以 `/todos clear`、`/resume` 换会话都不需要额外推送。
     """
     lines = [row for row, _ in _todo_panel_rows(loop)]
     lines.append(_status_line(loop, plan, default_mode=default_mode, default_model=default_model))
@@ -101,9 +102,9 @@ def _status_line(loop, plan: PlanState, *, default_mode: str, default_model: str
 
 
 def _todo_panel_rows(loop) -> list[tuple[str, str]]:
-    """当前会话的待办面板行（没有板子 / 面板为空 → 空列表）。
+    """当前会话的待办块行（没有板子 / 板子为空 → 空列表）。
 
-    面板文案走 HTML，所以要**转义**：待办内容是模型写的，里面出现 `<` 的几率不低，
+    这段文案走 HTML，所以要**转义**：待办内容是模型写的，里面出现 `<` 的几率不低，
     不转义会被 prompt_toolkit 当成标签解析（轻则丢字，重则报错）。
     截断到几行：状态栏是常驻的，不能让它把屏幕吃光。
     """
@@ -118,23 +119,6 @@ def _todo_panel_rows(loop) -> list[tuple[str, str]]:
 
 #: 状态栏里最多显示几行待办（+1 行摘要 +1 行状态）。再长就该用 `/todos` 看全量了。
 TOOLBAR_TODO_LINES = 4
-
-
-def push_todos(loop, todos=None) -> None:
-    """把待办面板推给终端（`/resume` 换会话、`/todos clear` 之后用）。
-
-    运行期的面板由 `TodosUpdated` 事件自动更新；这两个场景**没有事件**
-    （改的是板子本身，不是模型写了待办），所以要手工推一次 ——
-    否则会出现"面板还显示上一个会话的待办"这种最容易被当真的事情。
-    没有屏幕（headless / 测试）就静默跳过。
-    """
-    screen = getattr(loop, "screen", None)
-    if screen is None:
-        return
-    if todos is None:
-        board = getattr(loop, "todo_board", None)
-        todos = board.todos if board is not None else ()
-    screen.set_todos(todos)
 
 
 def make_prompt_session(loop, plan: PlanState, *, commands, default_mode: str, default_model: str):

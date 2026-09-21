@@ -5,7 +5,7 @@
    为什么要有：`vertical_overflow="visible"` 时内容一旦高过终端，Rich 擦不掉已经滚出
    可视区的行，每帧把半成品推进回滚区（离线复现：12 行终端 / 40 行回答 → 同一行重复 30 次）。
 2. **单一写入者**（Screen）：非交互时退化成纯文本（不建 Live）；`end_stream` 必须把状态
-   清干净（否则下一个 T 的等待提示/面板会叠在残留状态上）。
+   清干净（否则下一个 T 的等待提示/待办会叠在残留状态上）。
 3. **事件 → 显示**（RichPresenter）：工具行 / 耗时 / 失败原因 / 等待提示 / 收尾行。
 
 渲染用例一律接在模拟终端或 `io.StringIO` 上 —— `RichPresenter()` 不传 screen 会自己
@@ -629,102 +629,117 @@ if __name__ == "__main__":  # pragma: no cover
     unittest.main()
 
 
-class TestScreenTodoPanel(unittest.TestCase):
-    """常驻待办面板（W6-T7）：与流式/等待提示**同处一个 Live**，且不许把屏幕撑爆。
+class TestScreenPause(unittest.TestCase):
+    """`pause()` / `resume()`：`input()` / 审批那几秒必须由交互独占终端（B18）。
 
-    每个用例都在 `addCleanup` 里收面板：Live 活动期间 Rich 会把 `sys.stdout`
-    换成自己的代理（`_enable_redirect_io`），断言中途失败如果没收干净，
-    unittest 自己的输出会被写进模拟终端 —— 排查时看不到"Ran N tests"会非常费解。
+    用例都接在模拟终端上：断言"屏幕上还有什么"，而不是只看内部状态。
+
+    待办块 2026-09-21 起不再进 Live（只走底部状态栏），所以这里用**等待提示**
+    把 Live 支起来 —— 它是 Live 现在唯一"平时不在、需要才出现"的内容。
     """
 
     def _emu(self, rows: int = 12, width: int = 40):
         term, screen = _emu(rows=rows, width=width)
-        self.addCleanup(lambda: (screen.end_stream(), screen.set_todos(())))
+        self.addCleanup(lambda: (screen.end_stream(), screen.set_busy(None)))
         return term, screen
 
-    @staticmethod
-    def _todos(*specs):
-        from mini_claude.core.todos import parse_todos
-
-        return parse_todos([
-            {"content": c, "activeForm": c, "status": s} for c, s in specs
-        ])
-
-    def test_set_todos_起Live并显示面板(self):
-        term, s = self._emu()
-        self.assertIsNone(s.live, "没待办时不该有 Live")
-        s.set_todos(self._todos(("a", "in_progress"), ("b", "pending")))
-        self.assertIsNotNone(s.live)
-        self.assertIn("☑ 0/2 completed · a", term.text())
-        self.assertEqual(term.lines_with("[>] a"), ["[>] a"])
-        self.assertEqual(term.lines_with("[ ] b"), ["[ ] b"])
-
-    def test_清空面板收起Live(self):
-        term, s = self._emu()
-        s.set_todos(self._todos(("a", "pending")))
-        s.set_todos(())
-        self.assertIsNone(s.live, "面板没了就该把终端让回去（空闲期归 prompt_toolkit）")
-        self.assertEqual([ln for ln in term.visible if ln], [])
-
-    def test_重复推同一份不重绘(self):
-        term, s = self._emu()
-        todos = self._todos(("a", "pending"))
-        s.set_todos(todos)
-        before = term.bytes_written
-        s.set_todos(todos)          # 每次工具结果后都会被推一次 → 必须幂等
-        self.assertEqual(term.bytes_written, before)
-
-    def test_面板占用写进窗口预算(self):
-        """不扣面板行数的话，"面板出现"本身就会把 Live 顶出屏幕（B13 的触发条件）。"""
-        _, s = self._emu(rows=12)
-        self.assertEqual(s.stream_height(), 11, "无面板：只留 1 行安全边距")
-        s.set_todos(self._todos(("a", "pending"), ("b", "pending")))
-        self.assertEqual(s.stream_height(), 8, "12 - 1 边距 - 3 行面板")
+    def _live_up(self, s) -> None:
         s.set_busy("等待模型…")
-        self.assertEqual(s.stream_height(), 7, "等待提示也要占一行")
-        s.set_busy(None)
+        self.assertIsNotNone(s.live)
 
-    def test_面板与流式同屏不溢出(self):
+    def test_pause收掉Live不留残影(self):
+        term, s = self._emu()
+        self._live_up(s)
+        s.pause()
+        self.assertIsNone(s.live)
+        self.assertEqual([ln for ln in term.visible if ln], [], "画面必须被擦掉，不能留在回滚区")
+
+    def test_resume按当前状态重画一份(self):
+        term, s = self._emu()
+        self._live_up(s)
+        s.pause()
+        s.resume()
+        self.assertIsNotNone(s.live)
+        self.assertEqual(len(term.lines_with("等待模型…")), 1, "只许有一份")
+
+    def test_pause_resume幂等(self):
+        """审批可能连续发生（多个工具、`?` 追问）：多调几次不能炸、不能叠加。"""
+        term, s = self._emu()
+        s.pause()                       # 还没有 Live
+        s.pause()
+        s.resume()                      # 没有内容 → 不该凭空起 Live
+        self.assertIsNone(s.live)
+        self._live_up(s)
+        s.resume()
+        self.assertEqual(len(term.lines_with("等待模型…")), 1)
+
+    def test_pause期间普通打印照常(self):
+        """审批框是在 pause 之后打的：它必须成为回滚区里的一行，不跟 Live 抢位置。"""
+        term, s = self._emu()
+        self._live_up(s)
+        s.pause()
+        s.print("  Allow? (y/n): y")
+        s.resume()
+        text = term.text()
+        self.assertIn("Allow?", text)
+        self.assertEqual(len(term.lines_with("等待模型…")), 1, "提示行只有一份（在审批行下方）")
+
+
+class TestScreenHeightBudget(unittest.TestCase):
+    """Live 不许高过屏幕（B13 的判据）：预算里要扣掉等待提示那一行。"""
+
+    def _emu(self, rows: int = 12, width: int = 40):
+        term, screen = _emu(rows=rows, width=width)
+        self.addCleanup(lambda: (screen.end_stream(), screen.set_busy(None)))
+        return term, screen
+
+    def test_等待提示占用写进窗口预算(self):
+        _, s = self._emu(rows=12)
+        self.assertEqual(s.stream_height(), 11, "没提示：只留 1 行安全边距")
+        s.set_busy("等待模型…")
+        self.assertEqual(s.stream_height(), 10, "提示也要占一行")
+        s.set_busy(None)
+        self.assertEqual(s.stream_height(), 11)
+
+    def test_流式与提示同屏不溢出(self):
         """回归判据与 B13 同款：回滚区不许出现半成品（= Live 高过屏幕）。"""
         term, s = self._emu(rows=12, width=40)
-        s.set_todos(self._todos(("a", "in_progress"), ("b", "pending")))
+        s.set_busy("等待模型…")
         s.push_stream("\n".join(f"line-{i:02d}" for i in range(30)))
         s.end_stream()
 
         visible = [ln for ln in term.visible if ln]
         self.assertTrue(any("line-29" in ln for ln in visible), "最新内容要在屏幕上")
-        self.assertEqual(term.lines_with("☑ 0/2 completed · a"), ["☑ 0/2 completed · a"],
-                         "面板要在屏幕上（流式还在时）")
         for line in term.scrollback:
             self.assertNotIn("line-", line, "流式窗口不许把半成品推进回滚区")
 
-    def test_面板存在时普通打印仍插在区域上方(self):
-        """Live 与普通打印共存靠的是 Rich 的 render hook —— 面板在场也必须成立。"""
+    def test_提示活动时普通打印仍插在区域上方(self):
+        """Live 与普通打印共存靠的是 Rich 的 render hook —— 工具行插在提示行上方。"""
         term, s = self._emu()
-        s.set_todos(self._todos(("a", "in_progress")))
+        s.set_busy("等待模型…")
         s.print("  📖 Read (a.py)")
         s.print("  📖 Read (a.py) ✓")
         lines = [ln for ln in term.visible if ln]
-        self.assertIn("☑ 0/1 completed · a", lines)
-        self.assertLess(lines.index("  📖 Read (a.py)"), lines.index("☑ 0/1 completed · a"),
-                        "工具行要在面板上方（面板贴底，位置稳定）")
-
-    def test_非交互模式不画面板(self):
-        term, s = _emu(interactive=False)
-        s.set_todos(self._todos(("a", "pending")))
-        self.assertEqual(term.text().strip(), "", "管道/CI 里不该有面板")
-        self.assertIsNone(s.live)
-        s.set_todos(())
+        self.assertIn("  📖 Read (a.py) ✓", lines)
+        busy_line = term.lines_with("等待模型…")
+        self.assertEqual(len(busy_line), 1, "提示行要在屏幕上")
+        self.assertLess(lines.index("  📖 Read (a.py) ✓"), lines.index(busy_line[0]),
+                        "工具行要在提示行上方（提示贴底，位置稳定）")
 
 
-class TestPresenterTodoPanel(unittest.TestCase):
-    """事件 → 面板的接线：`TodosUpdated` 出现，`RunCompleted` 收起（W6-T7）。"""
+class TestTodosGoToToolbarOnly(unittest.TestCase):
+    """待办只走底部状态栏（2026-09-21 用户决定）：Running 期间**不进终端**。
+
+    为什么值得单独钉：面板曾是 W6-T7 的核心行为，撤掉它是"需求变更"而不是 bug 修复 ——
+    没有用例的话，下一次有人"顺手"把 `TodosUpdated` 接回 Screen 也不会有人发现。
+    状态栏那一侧由 `tests/test_repl_split.py` 的 `toolbar_text` 用例锁着。
+    """
 
     def setUp(self):
         from mini_claude.transport.presenter import RichPresenter
 
         term, screen = _emu()
-        self.addCleanup(lambda: (screen.end_stream(), screen.set_todos(())))
+        self.addCleanup(lambda: (screen.end_stream(), screen.set_busy(None)))
         self.term, self.screen = term, screen
         self.presenter = RichPresenter(streaming=True, screen=screen)
 
@@ -738,22 +753,21 @@ class TestPresenterTodoPanel(unittest.TestCase):
             todos=parse_todos([{"content": "读源码", "activeForm": "读源码中", "status": "in_progress"}]),
         )
 
-    def test_待办事件推面板(self):
+    def test_待办事件不往终端写(self):
         self.presenter(self._event_todos())
-        self.assertEqual(self.screen.todos[0].content, "读源码")
-        self.assertIn("[>] 读源码", self.term.text())
+        self.assertIsNone(self.screen.live, "待办不该把 Live 支起来")
+        self.assertEqual([ln for ln in self.term.visible if ln], [])
+        self.assertNotIn("读源码", self.term.text())
 
-    def test_RunCompleted收起面板(self):
-        from mini_claude.core.events import RunCompleted
-        from mini_claude.core.run import RunStatus
+    def test_待办事件不影响流式与提示(self):
+        from mini_claude.core.events import ModelCallStarted
 
+        self.presenter(ModelCallStarted(run_id="r1"))
         self.presenter(self._event_todos())
-        self.presenter(RunCompleted(run_id="r1", status=RunStatus.COMPLETED))
-        self.assertEqual(self.screen.todos, (), "运行结束就该把终端让回去")
-        self.assertIsNone(self.screen.live)
+        self.assertEqual(len(self.term.lines_with("等待模型…")), 1, "提示不受影响")
 
-    def test_收面板后不留stdout代理(self):
-        """空闲期的终端必须**干净地**交回 prompt_toolkit（W6-T7 的核心不变式）。
+    def test_收尾后不留stdout代理(self):
+        """空闲期的终端必须**干净地**交回 prompt_toolkit（不可逆的环境破坏）。
 
         为什么值得单独钉：Live 活动期间 Rich 会把 `sys.stdout` 换成 `FileProxy`
         （`rich/live.py:195` 的 `_enable_redirect_io`），只往 console 里写。
@@ -764,10 +778,16 @@ class TestPresenterTodoPanel(unittest.TestCase):
         """
         import sys
 
-        from mini_claude.core.events import RunCompleted
+        from mini_claude.core.events import ModelCallStarted, RunCompleted
         from mini_claude.core.run import RunStatus
 
         before = sys.stdout
-        self.presenter(self._event_todos())
+        self.presenter(ModelCallStarted(run_id="r1"))     # 起 Live（等待提示）
         self.presenter(RunCompleted(run_id="r1", status=RunStatus.COMPLETED))
         self.assertIs(sys.stdout, before, "Live 停下时 Rich 会还原 sys.stdout")
+        self.assertIsNone(self.screen.live)
+        self.assertIsNone(self.screen.busy)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

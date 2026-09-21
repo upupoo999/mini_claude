@@ -110,7 +110,7 @@ def create_agent(
 
     # 工具
     registry = ToolRegistry()
-    # 待办投影（W6-T5）：工具往它写、loop 靠它发现变化并广播、面板读它。
+    # 待办投影（W6-T5）：工具往它写、loop 靠它发现变化并广播、状态栏读它。
     # 同一份实例交给两边 —— 这是"同一份状态"的接线点。
     todo_board = TodoBoard()
     register_builtin_tools(
